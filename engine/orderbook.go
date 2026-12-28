@@ -341,6 +341,7 @@ func (ob *OrderBook) l2(side Side, level *PriceLevel, now int64) {
 		Side:      side,
 		Price:     level.Price,
 		Qty:       level.TotalQty,
+		Count:     level.Count,
 		Timestamp: now,
 	})
 }

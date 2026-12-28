@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"strconv"
+	"strings"
 )
 
 // Errors returned by the engine. Compare with errors.Is.
@@ -229,6 +231,7 @@ type L2Update struct {
 	Side      Side
 	Price     int64
 	Qty       int64 // New total qty at this level (0 = level removed)
+	Count     int32 // New number of orders at this level
 	Timestamp int64
 }
 
@@ -247,14 +250,41 @@ type L2Entry struct {
 	Count int32
 }
 
+// priceScale is the number of fixed-point units in 1.
+const priceScale = 10000
+
 // PriceFromFloat converts a decimal price to fixed point.
 func PriceFromFloat(f float64) int64 { return int64(math.Round(f * 10000)) }
 
 // PriceToFloat converts a fixed-point price to a float, for display only.
 func PriceToFloat(p int64) float64 { return float64(p) / 10000 }
 
-// FormatPrice renders a fixed-point price with 4 decimal places.
-func FormatPrice(p int64) string { return fmt.Sprintf("%.4f", PriceToFloat(p)) }
+// FormatPrice renders a fixed-point price with 4 decimal places. It is exact for
+// every int64, unlike a conversion through float64.
+func FormatPrice(p int64) string {
+	sign, u := "", uint64(p)
+	if p < 0 {
+		sign, u = "-", -u
+	}
+	frac := strconv.FormatUint(u%priceScale, 10)
+	return sign + strconv.FormatUint(u/priceScale, 10) + "." + "0000"[len(frac):] + frac
+}
+
+// ParsePrice converts a non-negative decimal string such as "150.25" to fixed
+// point without rounding. More than 4 decimal places is an error.
+func ParsePrice(s string) (int64, error) {
+	whole, frac, hasPoint := strings.Cut(s, ".")
+	if hasPoint && (frac == "" || len(frac) > 4) {
+		return 0, fmt.Errorf("%w: price %q must have 1 to 4 digits after the decimal point", ErrInvalidOrder, s)
+	}
+	digits := whole + frac + "0000"[len(frac):]
+	// ParseUint rejects signs; the bit size keeps the result within int64.
+	p, err := strconv.ParseUint(digits, 10, 63)
+	if err != nil || whole == "" {
+		return 0, fmt.Errorf("%w: price %q is not a valid decimal number", ErrInvalidOrder, s)
+	}
+	return int64(p), nil
+}
 
 // validateOrder checks the order fields that do not depend on book state.
 func validateOrder(side Side, typ OrderType, price, qty int64) error {

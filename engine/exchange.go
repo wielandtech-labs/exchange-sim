@@ -129,22 +129,35 @@ func (e *Exchange) matcher(symbol string) (*Matcher, error) {
 // It does not wait for the match: outcomes that depend on the book, such as a
 // FOK rejection, arrive as execution reports. price is ignored for Market orders.
 func (e *Exchange) SubmitOrder(symbol string, side Side, typ OrderType, price, qty int64) (uint64, error) {
+	id := e.NextOrderID()
+	if err := e.SubmitOrderWithID(id, symbol, side, typ, price, qty); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// NextOrderID reserves an order ID for SubmitOrderWithID.
+func (e *Exchange) NextOrderID() uint64 { return e.idGen.Next() }
+
+// SubmitOrderWithID is SubmitOrder for an ID reserved with NextOrderID. Knowing
+// the ID up front lets a caller prepare for the order's execution reports, which
+// can arrive before this returns. Each ID must be submitted at most once.
+func (e *Exchange) SubmitOrderWithID(id uint64, symbol string, side Side, typ OrderType, price, qty int64) error {
 	m, err := e.matcher(symbol)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if err := validateOrder(side, typ, price, qty); err != nil {
-		return 0, err
+		return err
 	}
 
-	id := e.idGen.Next()
 	o := m.book.AcquireOrder()
 	o.ID, o.Symbol, o.Side, o.Type, o.Price, o.Qty = id, symbol, side, typ, price, qty
 	if err := m.Submit(OrderRequest{Type: NewOrder, Order: o}); err != nil {
 		m.book.releaseOrder(o)
-		return 0, err
+		return err
 	}
-	return id, nil
+	return nil
 }
 
 // CancelOrder cancels a resting order and waits for the result, so that
