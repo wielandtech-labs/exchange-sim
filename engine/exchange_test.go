@@ -3,6 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -84,7 +87,7 @@ func TestMatcherSubmit(t *testing.T) {
 // Every request accepted while racing with Stop must still be processed.
 func TestMatcherStopLosesNothing(t *testing.T) {
 	for range 50 {
-		m := newMatcher(testSymbol, 4096, 4096, OverflowDrop, nil)
+		m := newMatcher(testSymbol, 4096, 4096, OverflowDrop, nil, slog.Default())
 		m.Start(context.Background())
 		var wg sync.WaitGroup
 		accepted := make([]int, 4)
@@ -150,10 +153,75 @@ func TestExchangeRouting(t *testing.T) {
 	orders := ex.matchers["AAPL"].metrics.orderCount
 	assert.InDelta(t, 1, testutil.ToFloat64(orders[Sell][Limit][New]), 0)
 	assert.InDelta(t, 1, testutil.ToFloat64(orders[Buy][IOC][Filled]), 0)
-	assert.InDelta(t, 1, testutil.ToFloat64(ex.matchers["AAPL"].metrics.askDepth), 0)
 	n, err := testutil.GatherAndCount(reg, "exchange_matching_latency_nanoseconds")
 	require.NoError(t, err)
 	assert.Equal(t, 2, n, "one histogram per symbol")
+}
+
+func TestExchangeMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	ex := NewExchange([]string{"AAPL", "MSFT"}, ExchangeConfig{Registerer: reg})
+	submit := func(side Side, typ OrderType, price, qty int64) uint64 {
+		id, err := ex.SubmitOrder("AAPL", side, typ, price, qty)
+		require.NoError(t, err)
+		return id
+	}
+	ex.Start(context.Background())
+	out := collect(ex)
+	submit(Sell, Limit, 20000, 10)
+	submit(Sell, Limit, 20000, 5)
+	submit(Sell, Limit, 30000, 7)
+	submit(Buy, Limit, 10000, 4)
+	require.NoError(t, ex.CancelOrder("AAPL", submit(Buy, Limit, 15000, 9)))
+	submit(Buy, IOC, 20000, 12) // Fills the first order and part of the second.
+	within(t, "Stop", ex.Stop)
+	out.wg.Wait()
+
+	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP exchange_best_price Best bid (side=buy) or ask (side=sell) price; NaN while that side is empty.
+# TYPE exchange_best_price gauge
+exchange_best_price{side="buy",symbol="AAPL"} 1
+exchange_best_price{side="buy",symbol="MSFT"} NaN
+exchange_best_price{side="sell",symbol="AAPL"} 2
+exchange_best_price{side="sell",symbol="MSFT"} NaN
+# HELP exchange_book_depth Number of price levels in the book.
+# TYPE exchange_book_depth gauge
+exchange_book_depth{side="buy",symbol="AAPL"} 1
+exchange_book_depth{side="buy",symbol="MSFT"} 0
+exchange_book_depth{side="sell",symbol="AAPL"} 2
+exchange_book_depth{side="sell",symbol="MSFT"} 0
+# HELP exchange_book_total_qty Total resting quantity in the book.
+# TYPE exchange_book_total_qty gauge
+exchange_book_total_qty{side="buy",symbol="AAPL"} 4
+exchange_book_total_qty{side="buy",symbol="MSFT"} 0
+exchange_book_total_qty{side="sell",symbol="AAPL"} 10
+exchange_book_total_qty{side="sell",symbol="MSFT"} 0
+# HELP exchange_inbox_length Requests waiting in the matcher's inbox.
+# TYPE exchange_inbox_length gauge
+exchange_inbox_length{symbol="AAPL"} 0
+exchange_inbox_length{symbol="MSFT"} 0
+# HELP exchange_trades_total Trades executed.
+# TYPE exchange_trades_total counter
+exchange_trades_total{symbol="AAPL"} 2
+exchange_trades_total{symbol="MSFT"} 0
+`), "exchange_best_price", "exchange_book_depth", "exchange_book_total_qty", "exchange_inbox_length", "exchange_trades_total"))
+}
+
+func TestInboxLengthMetric(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMatcher(testSymbol, 4, reg) // Not started, so requests stay queued.
+	for id := range uint64(3) {
+		require.NoError(t, m.Submit(OrderRequest{Type: CancelOrder, OrderID: id}))
+	}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	got := math.NaN()
+	for _, f := range families {
+		if f.GetName() == "exchange_inbox_length" {
+			got = f.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	assert.Equal(t, 3.0, got)
 }
 
 // Concurrent flow on small buffers must neither lose nor duplicate quantity.

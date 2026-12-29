@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -58,18 +59,23 @@ func listenAndRun(ctx context.Context, cfg config, log *slog.Logger) error {
 // dependency order: clients first, then matching, then the output consumers.
 func run(ctx context.Context, cfg config, log *slog.Logger, apiListener, metricsListener net.Listener) error {
 	reg := prometheus.NewRegistry()
-	metrics := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
+	registerRuntimeMetrics(reg)
+	httpLog := slog.NewLogLogger(log.Handler(), slog.LevelWarn)
+	metrics := promhttp.HandlerFor(reg, promhttp.HandlerOpts{ErrorLog: httpLog})
 
 	ex := engine.NewExchange(cfg.symbols, engine.ExchangeConfig{
 		InboxSize:     cfg.inboxSize,
 		OutputBufSize: cfg.outputBufSize,
 		Registerer:    reg,
+		Logger:        log.With("component", "engine"),
 	})
-	hub := feed.NewHub(ex.Symbols())
+	hub := feed.NewHub(ex.Symbols(), log.With("component", "feed"))
 	srv := api.NewServer(ex, hub, api.Config{
 		RateLimitRPS:   cfg.rateLimitRPS,
 		RateLimitBurst: cfg.rateBurst,
 		Metrics:        metrics,
+		Registerer:     reg,
+		Logger:         log.With("component", "api"),
 	})
 
 	// Matching stalls unless all three outputs are drained, so these consumers
@@ -86,7 +92,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger, apiListener, metrics
 
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("GET /metrics", metrics)
-	apiHTTP, metricsHTTP := newHTTPServer(srv), newHTTPServer(metricsMux)
+	apiHTTP, metricsHTTP := newHTTPServer(srv, httpLog), newHTTPServer(metricsMux, httpLog)
 	failed := make(chan error, 2)
 	go func() { failed <- apiHTTP.Serve(apiListener) }()
 	go func() { failed <- metricsHTTP.Serve(metricsListener) }()
@@ -115,7 +121,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger, apiListener, metrics
 	return err
 }
 
-func newHTTPServer(h http.Handler) *http.Server {
+func newHTTPServer(h http.Handler, errorLog *log.Logger) *http.Server {
 	// Upgraded WebSocket connections are exempt from these and manage their own.
 	return &http.Server{
 		Handler:           h,
@@ -123,6 +129,7 @@ func newHTTPServer(h http.Handler) *http.Server {
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		ErrorLog:          errorLog,
 	}
 }
 

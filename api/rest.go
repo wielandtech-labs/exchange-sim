@@ -2,9 +2,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/wielandtech-labs/exchange-sim/engine"
 	"github.com/wielandtech-labs/exchange-sim/feed"
@@ -32,17 +35,21 @@ type Config struct {
 	FeedBuffer     int     // Messages queued per market data connection (default: 256)
 	OrderBuffer    int     // Messages queued per order connection (default: 4096)
 
-	Metrics http.Handler // Serves GET /metrics; nil leaves the route out
+	Metrics    http.Handler          // Serves GET /metrics; nil leaves the route out
+	Registerer prometheus.Registerer // Destination of the API's own metrics; nil disables export
+	Logger     *slog.Logger          // Default: slog.Default()
 }
 
 // Server serves the REST and WebSocket APIs of one exchange.
 type Server struct {
-	ex     *engine.Exchange
-	hub    *feed.Hub
-	cfg    Config
-	orders *orderStore
-	router http.Handler
-	ready  atomic.Bool
+	ex      *engine.Exchange
+	hub     *feed.Hub
+	cfg     Config
+	log     *slog.Logger
+	metrics *metrics
+	orders  *orderStore
+	router  http.Handler
+	ready   atomic.Bool
 
 	mu     sync.Mutex
 	conns  map[*wsConn]struct{}
@@ -69,12 +76,17 @@ func NewServer(ex *engine.Exchange, hub *feed.Hub, cfg Config) *Server {
 		// takes a bigger burst than the feed does.
 		cfg.OrderBuffer = 4096
 	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
 	s := &Server{
-		ex:     ex,
-		hub:    hub,
-		cfg:    cfg,
-		orders: newOrderStore(cfg.OrderHistory),
-		conns:  make(map[*wsConn]struct{}),
+		ex:      ex,
+		hub:     hub,
+		cfg:     cfg,
+		log:     cfg.Logger,
+		metrics: newMetrics(cfg.Registerer),
+		orders:  newOrderStore(cfg.OrderHistory),
+		conns:   make(map[*wsConn]struct{}),
 	}
 	s.router = s.routes()
 	return s
@@ -82,6 +94,7 @@ func NewServer(ex *engine.Exchange, hub *feed.Hub, cfg Config) *Server {
 
 func (s *Server) routes() http.Handler {
 	r := chi.NewRouter()
+	r.Use(s.observeRequests)
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, &apiError{http.StatusNotFound, "not_found", "no such endpoint"})
 	})
@@ -121,7 +134,14 @@ func (s *Server) SetReady(ready bool) { s.ready.Store(ready) }
 // notifying the connections that own the orders, until the stream is closed. It
 // never waits for a client. It must be called exactly once.
 func (s *Server) Run() {
+	ctx := context.Background()
 	for r := range s.ex.ExecReports() {
+		if s.log.Enabled(ctx, slog.LevelDebug) {
+			s.log.LogAttrs(ctx, slog.LevelDebug, "execution report",
+				slog.Uint64("order_id", r.OrderID), slog.String("symbol", r.Symbol),
+				slog.String("status", r.Status.String()), slog.Int64("filled_qty", r.FilledQty),
+				slog.Int64("remaining_qty", r.Qty), slog.Uint64("trade_id", r.TradeID))
+		}
 		if owner := s.orders.apply(r); owner != nil {
 			owner.Send(encodeReport(r))
 		}
@@ -197,8 +217,28 @@ func (r orderRequest) parse() (order, error) {
 	return o, err
 }
 
-// submit queues an order whose reports go to owner, which may be nil.
+// submit queues an order whose reports go to owner, which may be nil. The order
+// ID in its log entries also appears in the order's execution reports, so that it
+// traces an order from entry to completion.
 func (s *Server) submit(req orderRequest, owner *wsConn) (order, error) {
+	o, err := s.enter(req, owner)
+	ctx := context.Background()
+	if !s.log.Enabled(ctx, slog.LevelDebug) {
+		return o, err
+	}
+	if err != nil {
+		s.log.LogAttrs(ctx, slog.LevelDebug, "order refused",
+			slog.String("symbol", req.Symbol), slog.String("reason", err.Error()))
+		return o, err
+	}
+	s.log.LogAttrs(ctx, slog.LevelDebug, "order accepted",
+		slog.Uint64("order_id", o.id), slog.String("symbol", o.symbol), slog.String("side", o.side.String()),
+		slog.String("type", o.typ.String()), slog.String("price", engine.FormatPrice(o.price)),
+		slog.Int64("qty", o.qty))
+	return o, nil
+}
+
+func (s *Server) enter(req orderRequest, owner *wsConn) (order, error) {
 	o, err := req.parse()
 	if err != nil {
 		return order{}, err

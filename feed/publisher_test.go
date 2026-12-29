@@ -48,7 +48,7 @@ type harness struct {
 // start runs a hub on unbuffered inputs: once a send returns, everything sent
 // before it has been fully published.
 func start(t *testing.T, symbols ...string) *harness {
-	h := &harness{hub: NewHub(symbols), trades: make(chan engine.Trade), l2: make(chan engine.L2Update)}
+	h := &harness{hub: NewHub(symbols, nil), trades: make(chan engine.Trade), l2: make(chan engine.L2Update)}
 	go h.hub.Run(h.trades, h.l2)
 	t.Cleanup(h.stop)
 	return h

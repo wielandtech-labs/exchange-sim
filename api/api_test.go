@@ -36,7 +36,7 @@ func newTestServer(t *testing.T, cfg Config) *testServer {
 		cfg.RateLimitRPS, cfg.RateLimitBurst = 1e6, 1e6
 	}
 	ex := engine.NewExchange([]string{"AAPL", "MSFT"}, engine.ExchangeConfig{})
-	hub := feed.NewHub(ex.Symbols())
+	hub := feed.NewHub(ex.Symbols(), cfg.Logger)
 	srv := NewServer(ex, hub, cfg)
 	var consumers sync.WaitGroup
 	consumers.Add(2)
@@ -422,7 +422,8 @@ func TestSlowConsumer(t *testing.T) {
 	assert.True(t, c.Send(nil))
 	assert.False(t, c.Send(nil))
 	assert.False(t, c.Send(nil))
-	assert.Equal(t, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "slow consumer"), c.reason)
+	assert.Equal(t, websocket.ClosePolicyViolation, c.code)
+	assert.Equal(t, "slow consumer", c.text)
 
 	s := newTestServer(t, Config{FeedBuffer: 1})
 	stalled := s.dial("/api/v1/ws/feed")

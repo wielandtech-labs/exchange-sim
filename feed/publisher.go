@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 
@@ -37,6 +38,7 @@ type Hub struct {
 	symbols  map[string]*symbolFeed // Fixed at construction, so read without locking
 	commands chan command
 	done     chan struct{} // Closed when Run returns
+	log      *slog.Logger
 }
 
 type subscribers map[Subscriber]struct{}
@@ -70,12 +72,17 @@ type topic struct {
 	book bool // Otherwise trades
 }
 
-// NewHub creates a hub for the given symbols. Call Run to begin publishing.
-func NewHub(symbols []string) *Hub {
+// NewHub creates a hub for the given symbols. Call Run to begin publishing. A nil
+// log selects slog.Default().
+func NewHub(symbols []string, log *slog.Logger) *Hub {
+	if log == nil {
+		log = slog.Default()
+	}
 	h := &Hub{
 		symbols:  make(map[string]*symbolFeed, len(symbols)),
 		commands: make(chan command),
 		done:     make(chan struct{}),
+		log:      log,
 	}
 	for _, s := range symbols {
 		h.symbols[s] = &symbolFeed{symbol: s, bookSubs: subscribers{}, tradeSubs: subscribers{}}
@@ -88,6 +95,8 @@ func NewHub(symbols []string) *Hub {
 // It must be called exactly once.
 func (h *Hub) Run(trades <-chan engine.Trade, updates <-chan engine.L2Update) {
 	defer close(h.done)
+	h.log.Debug("market data feed started", "symbols", len(h.symbols))
+	defer h.log.Debug("market data feed stopped")
 	for trades != nil || updates != nil {
 		select {
 		case t, ok := <-trades:
@@ -112,13 +121,21 @@ func (h *Hub) Run(trades <-chan engine.Trade, updates <-chan engine.L2Update) {
 // a snapshot of the full book, followed by every later update. If any channel is
 // unknown, none are subscribed.
 func (h *Hub) Subscribe(sub Subscriber, channels []string) error {
-	return h.request(subscribe, sub, channels)
+	err := h.request(subscribe, sub, channels)
+	if err == nil {
+		h.log.Debug("subscribed", "channels", channels)
+	}
+	return err
 }
 
 // Unsubscribe removes sub from channels, ignoring any it is not subscribed to.
 // Messages that are already queued may still arrive afterwards.
 func (h *Hub) Unsubscribe(sub Subscriber, channels []string) error {
-	return h.request(unsubscribe, sub, channels)
+	err := h.request(unsubscribe, sub, channels)
+	if err == nil {
+		h.log.Debug("unsubscribed", "channels", channels)
+	}
+	return err
 }
 
 // Remove unsubscribes sub from everything.
@@ -220,6 +237,7 @@ func (h *Hub) publishUpdate(u engine.L2Update) {
 func (h *Hub) broadcast(subs subscribers, msg []byte) {
 	for sub := range subs {
 		if !sub.Send(msg) {
+			h.log.Debug("dropping subscriber that is slow or gone")
 			h.drop(sub)
 		}
 	}
