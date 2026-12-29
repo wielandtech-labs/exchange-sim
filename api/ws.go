@@ -1,0 +1,279 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/wielandtech-labs/exchange-sim/engine"
+	"github.com/wielandtech-labs/exchange-sim/feed"
+)
+
+const (
+	writeWait    = 5 * time.Second  // Limit for one write, and so for closing a stalled client
+	pongWait     = 60 * time.Second // A client silent for this long is considered gone
+	pingInterval = pongWait * 9 / 10
+)
+
+// The zero CheckOrigin refuses browsers on other origins.
+var upgrader = websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096}
+
+// wsConn is one client connection. The read pump runs on the HTTP handler's
+// goroutine and the write pump on its own; only the latter writes to conn.
+type wsConn struct {
+	conn    *websocket.Conn
+	out     chan []byte
+	closing chan struct{}
+	once    sync.Once
+	reason  []byte // Close frame payload; written before closing is closed
+}
+
+// Send queues a message without blocking. If the buffer is full, the client is
+// too slow and gets disconnected. It returns false once the connection is
+// closing. It implements feed.Subscriber.
+func (c *wsConn) Send(msg []byte) bool {
+	select {
+	case <-c.closing:
+		return false
+	default:
+	}
+	select {
+	case c.out <- msg:
+		return true
+	default:
+		c.close(websocket.ClosePolicyViolation, "slow consumer")
+		return false
+	}
+}
+
+func (c *wsConn) sendJSON(v any) {
+	msg, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // Impossible for the plain structs sent here.
+	}
+	c.Send(msg)
+}
+
+// sendError reports a failed request on the connection.
+func (c *wsConn) sendError(e *apiError) {
+	c.sendJSON(struct {
+		Type string `json:"type"`
+		*apiError
+	}{"error", e})
+}
+
+// close asks the write pump to shut the connection down. The first call wins.
+func (c *wsConn) close(code int, text string) {
+	c.once.Do(func() {
+		c.reason = websocket.FormatCloseMessage(code, text)
+		close(c.closing)
+	})
+}
+
+// writePump sends queued messages and pings until the connection closes. Closing
+// the underlying connection on return also ends the read pump.
+func (c *wsConn) writePump() {
+	ping := time.NewTicker(pingInterval)
+	defer ping.Stop()
+	defer func() { _ = c.conn.Close() }()
+	defer c.close(websocket.CloseAbnormalClosure, "") // After a write error, refuses further sends.
+
+	for {
+		var err error
+		select {
+		case <-c.closing:
+			_ = c.conn.WriteControl(websocket.CloseMessage, c.reason, time.Now().Add(writeWait))
+			return
+		case msg := <-c.out:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			err = c.conn.WriteMessage(websocket.TextMessage, msg)
+		case <-ping.C:
+			err = c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// readPump passes each incoming message to handle until the connection fails.
+func (c *wsConn) readPump(handle func(msg []byte)) {
+	c.conn.SetReadLimit(maxBodyBytes)
+	extend := func(string) error { return c.conn.SetReadDeadline(time.Now().Add(pongWait)) }
+	_ = extend("")
+	c.conn.SetPongHandler(extend)
+	for {
+		_, msg, err := c.conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = extend("")
+		handle(msg)
+	}
+}
+
+// serveSocket upgrades the request and serves the connection until it ends.
+func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, buffer int, handle func(*wsConn, []byte)) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return // Upgrade has already replied.
+	}
+	c := &wsConn{conn: conn, out: make(chan []byte, buffer), closing: make(chan struct{})}
+	if !s.track(c) {
+		c.close(websocket.CloseGoingAway, "server shutting down")
+		c.writePump()
+		return
+	}
+	defer s.untrack(c)
+
+	written := make(chan struct{})
+	go func() { defer close(written); c.writePump() }()
+	c.readPump(func(msg []byte) { handle(c, msg) })
+	c.close(websocket.CloseNormalClosure, "")
+	<-written
+}
+
+// track registers a connection for Close, or reports that it is too late.
+func (s *Server) track(c *wsConn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	s.connWG.Add(1)
+	return true
+}
+
+func (s *Server) untrack(c *wsConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.conns, c)
+	s.connWG.Done()
+}
+
+// Close disconnects every WebSocket client, which http.Server.Shutdown does not
+// do, and waits until none can submit any more requests. Call it before
+// stopping the exchange.
+func (s *Server) Close() {
+	s.mu.Lock()
+	s.closed = true
+	for c := range s.conns {
+		c.close(websocket.CloseGoingAway, "server shutting down")
+	}
+	s.mu.Unlock()
+	s.connWG.Wait()
+}
+
+// handleOrderSocket accepts orders and cancels, and reports on the orders that
+// were entered on the same connection. Orders outlive the connection.
+func (s *Server) handleOrderSocket(w http.ResponseWriter, r *http.Request) {
+	s.serveSocket(w, r, s.cfg.OrderBuffer, func(c *wsConn, msg []byte) {
+		if err := s.handleOrderMessage(c, msg); err != nil {
+			c.sendError(err)
+		}
+	})
+}
+
+func (s *Server) handleOrderMessage(c *wsConn, msg []byte) *apiError {
+	var req struct {
+		Action  string `json:"action"`
+		OrderID uint64 `json:"order_id"`
+		orderRequest
+	}
+	if err := json.Unmarshal(msg, &req); err != nil {
+		return malformed(err)
+	}
+	var err error
+	switch req.Action {
+	case "new_order":
+		_, err = s.submit(req.orderRequest, c)
+	case "cancel":
+		// Only this connection's own orders: the confirmation is an execution
+		// report, which goes to the owner. Any order can be canceled over REST.
+		o, ok := s.orders.get(req.OrderID)
+		if !ok || o.owner != c {
+			return &apiError{http.StatusNotFound, "order_not_found", "no such live order on this connection"}
+		}
+		err = s.ex.CancelOrder(o.symbol, o.id)
+	default:
+		return &apiError{http.StatusBadRequest, "invalid_request", "action must be new_order or cancel"}
+	}
+	if err != nil {
+		return toAPIError(err)
+	}
+	return nil
+}
+
+// handleFeedSocket streams the market data channels that the client subscribes to.
+func (s *Server) handleFeedSocket(w http.ResponseWriter, r *http.Request) {
+	var sub *wsConn
+	s.serveSocket(w, r, s.cfg.FeedBuffer, func(c *wsConn, msg []byte) {
+		sub = c
+		if err := s.handleFeedMessage(c, msg); err != nil {
+			c.sendError(err)
+		}
+	})
+	if sub != nil {
+		s.hub.Remove(sub)
+	}
+}
+
+func (s *Server) handleFeedMessage(c *wsConn, msg []byte) *apiError {
+	var req struct {
+		Action   string   `json:"action"`
+		Channels []string `json:"channels"`
+	}
+	if err := json.Unmarshal(msg, &req); err != nil {
+		return malformed(err)
+	}
+	var err error
+	switch req.Action {
+	case "subscribe":
+		err = s.hub.Subscribe(c, req.Channels)
+	case "unsubscribe":
+		err = s.hub.Unsubscribe(c, req.Channels)
+	default:
+		return &apiError{http.StatusBadRequest, "invalid_request", "action must be subscribe or unsubscribe"}
+	}
+	if err != nil {
+		return toAPIError(err)
+	}
+	return nil
+}
+
+type reportMessage struct {
+	Type      string `json:"type"`
+	OrderID   uint64 `json:"order_id"`
+	Symbol    string `json:"symbol"`
+	Side      string `json:"side"`
+	Status    string `json:"status"`
+	FilledQty int64  `json:"filled_qty"`
+	AvgFillPx string `json:"avg_fill_px,omitempty"` // Absent until the first fill
+	TradeID   uint64 `json:"trade_id,omitempty"`    // Present if this report is from a fill
+	Timestamp string `json:"timestamp"`
+}
+
+func encodeReport(r engine.ExecutionReport) []byte {
+	m := reportMessage{
+		Type:      "exec_report",
+		OrderID:   r.OrderID,
+		Symbol:    r.Symbol,
+		Side:      r.Side.String(),
+		Status:    r.Status.String(),
+		FilledQty: r.FilledQty,
+		TradeID:   r.TradeID,
+		Timestamp: feed.FormatTime(r.Timestamp),
+	}
+	if r.FilledQty > 0 {
+		m.AvgFillPx = engine.FormatPrice(r.AvgFillPx)
+	}
+	msg, err := json.Marshal(m)
+	if err != nil {
+		panic(err) // Impossible for a plain struct.
+	}
+	return msg
+}

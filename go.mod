@@ -3,9 +3,12 @@ module github.com/wielandtech-labs/exchange-sim
 go 1.23.0
 
 require (
+	github.com/go-chi/chi/v5 v5.3.2
+	github.com/gorilla/websocket v1.5.3
 	github.com/prometheus/client_golang v1.23.2
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/btree v1.8.2
+	golang.org/x/time v0.12.0
 )
 
 require (
