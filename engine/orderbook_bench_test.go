@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math/rand/v2"
+	"runtime"
 	"testing"
 )
 
@@ -97,5 +98,50 @@ func BenchmarkMixedWorkload(b *testing.B) {
 			// Recent IDs, so that a realistic share are still resting.
 			_ = ob.CancelOrder(id - min(id, 1+rng.Uint64N(100)))
 		}
+	}
+}
+
+// BenchmarkOrderPool compares taking orders from the book's pool with allocating
+// each one. Every pair of orders trades, so both become garbage or go back.
+func BenchmarkOrderPool(b *testing.B) {
+	run := func(b *testing.B, acquire func(*OrderBook) *Order) {
+		ob := newBenchBook()
+		add := func(id uint64, side Side) {
+			o := acquire(ob)
+			o.ID, o.Symbol, o.Side, o.Type, o.Price, o.Qty = id, testSymbol, side, Limit, benchMid, 10
+			_ = ob.AddOrder(o)
+		}
+		add(1, Sell) // Keeps the price level, and so its allocation, out of the comparison.
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			add(uint64(2*i+2), Sell)
+			add(uint64(2*i+3), Buy)
+		}
+	}
+	b.Run("pooled", func(b *testing.B) { run(b, (*OrderBook).AcquireOrder) })
+	b.Run("allocated", func(b *testing.B) {
+		// The book still offers finished orders to the pool, but nothing takes them.
+		run(b, func(*OrderBook) *Order { return new(Order) })
+	})
+}
+
+// BenchmarkRestingOrderMemory reports the heap that a book of 1M orders holds.
+func BenchmarkRestingOrderMemory(b *testing.B) {
+	const orders = 1_000_000
+	heap := func() uint64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	for range b.N {
+		before := heap()
+		ob := newBenchBook()
+		for i := range orders {
+			benchAdd(ob, uint64(i+1), Buy, Limit, benchMid-int64(i%1000)*100, 10)
+		}
+		b.ReportMetric(float64(heap()-before)/(1<<20), "MB/1M-orders")
+		runtime.KeepAlive(ob)
 	}
 }
