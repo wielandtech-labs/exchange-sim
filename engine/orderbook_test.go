@@ -423,9 +423,12 @@ func TestOrderBookMatchesReference(t *testing.T) {
 			}
 			for side, levels := range map[Side][]L2Entry{Buy: snap.Bids, Sell: snap.Asks} {
 				require.Len(t, replay[side], len(levels))
+				var total int64
 				for _, l := range levels {
 					require.Equal(t, l.Qty, replay[side][l.Price])
+					total += l.Qty
 				}
+				require.Equal(t, total, *ob.restingQty(side))
 			}
 			drain(ob.ExecRpts)
 		}

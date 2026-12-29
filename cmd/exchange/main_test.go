@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -69,13 +74,20 @@ func TestRunServesAndShutsDown(t *testing.T) {
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusCreated, resp.StatusCode)
+	runtime.GC()
+	var exported string
 	for _, url := range []string{apiURL + "/metrics", "http://" + metricsL.Addr().String() + "/metrics"} {
 		resp, err := http.Get(url)
 		require.NoError(t, err)
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		assert.Contains(t, string(body), "exchange_orders_total", url)
+		exported = string(body)
+		assert.Contains(t, exported, "exchange_orders_total", url)
 	}
+	assert.Regexp(t, `(?m)^exchange_gc_pause_seconds_count [1-9]`, exported)
+	assert.Regexp(t, `(?m)^exchange_goroutines [1-9]`, exported)
+	assert.Regexp(t, `(?m)^exchange_alloc_bytes [1-9]`, exported)
+	checkDashboards(t, exported)
 
 	cancel()
 	select {
@@ -83,5 +95,46 @@ func TestRunServesAndShutsDown(t *testing.T) {
 		assert.NoError(t, err)
 	case <-time.After(10 * time.Second):
 		t.Fatal("shutdown timed out")
+	}
+}
+
+// checkDashboards verifies that the Grafana dashboards are well formed and only
+// query metrics that the server exports.
+func checkDashboards(t *testing.T, exported string) {
+	files, err := filepath.Glob("../../deploy/monitoring/dashboards/*.json")
+	require.NoError(t, err)
+	require.Len(t, files, 3)
+	metric := regexp.MustCompile(`exchange_[a-z_]+`)
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		require.NoError(t, err)
+		var dashboard struct {
+			UID    string `json:"uid"`
+			Title  string `json:"title"`
+			Panels []struct {
+				Type    string `json:"type"`
+				Title   string `json:"title"`
+				Targets []struct {
+					Expr string `json:"expr"`
+				} `json:"targets"`
+			} `json:"panels"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &dashboard), file)
+		assert.Equal(t, strings.TrimSuffix(filepath.Base(file), ".json"), strings.TrimPrefix(dashboard.UID, "exchange-sim-"))
+		assert.NotEmpty(t, dashboard.Title, file)
+		assert.NotEmpty(t, dashboard.Panels, file)
+		for _, p := range dashboard.Panels {
+			if p.Type == "row" {
+				continue
+			}
+			assert.NotEmpty(t, p.Targets, "%s: %s", file, p.Title)
+			for _, target := range p.Targets {
+				names := metric.FindAllString(target.Expr, -1)
+				assert.NotEmpty(t, names, "%s: %s", file, p.Title)
+				for _, name := range names {
+					assert.Regexp(t, `(?m)^`+name+`[{ ]`, exported, "%s: %s", file, p.Title)
+				}
+			}
+		}
 	}
 }

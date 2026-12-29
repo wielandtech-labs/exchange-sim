@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ type ExchangeConfig struct {
 	Overflow      OverflowPolicy // What to do when outputs are full (default: OverflowBlock)
 
 	Registerer prometheus.Registerer // Metrics destination; nil disables export
+	Logger     *slog.Logger          // Default: slog.Default()
 }
 
 // Exchange manages multiple Matchers (one per symbol) and routes orders.
@@ -57,6 +59,9 @@ func NewExchange(symbols []string, cfg ExchangeConfig) *Exchange {
 	if cfg.OutputBufSize <= 0 {
 		cfg.OutputBufSize = defaultOutputBufSize
 	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
 
 	e := &Exchange{
 		matchers: make(map[string]*Matcher, len(symbols)),
@@ -70,7 +75,7 @@ func NewExchange(symbols []string, cfg ExchangeConfig) *Exchange {
 		if _, dup := e.matchers[s]; dup {
 			continue
 		}
-		e.matchers[s] = newMatcher(s, cfg.InboxSize, cfg.OutputBufSize, cfg.Overflow, cfg.Registerer)
+		e.matchers[s] = newMatcher(s, cfg.InboxSize, cfg.OutputBufSize, cfg.Overflow, cfg.Registerer, cfg.Logger)
 		e.symbols = append(e.symbols, s)
 	}
 	return e

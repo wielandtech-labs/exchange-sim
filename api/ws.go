@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/wielandtech-labs/exchange-sim/engine"
 	"github.com/wielandtech-labs/exchange-sim/feed"
@@ -28,7 +31,11 @@ type wsConn struct {
 	out     chan []byte
 	closing chan struct{}
 	once    sync.Once
-	reason  []byte // Close frame payload; written before closing is closed
+	sent    prometheus.Counter
+
+	// Why the connection closed; written before closing is closed.
+	code int
+	text string
 }
 
 // Send queues a message without blocking. If the buffer is full, the client is
@@ -68,7 +75,7 @@ func (c *wsConn) sendError(e *apiError) {
 // close asks the write pump to shut the connection down. The first call wins.
 func (c *wsConn) close(code int, text string) {
 	c.once.Do(func() {
-		c.reason = websocket.FormatCloseMessage(code, text)
+		c.code, c.text = code, text
 		close(c.closing)
 	})
 }
@@ -85,11 +92,14 @@ func (c *wsConn) writePump() {
 		var err error
 		select {
 		case <-c.closing:
-			_ = c.conn.WriteControl(websocket.CloseMessage, c.reason, time.Now().Add(writeWait))
+			_ = c.conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(c.code, c.text), time.Now().Add(writeWait))
 			return
 		case msg := <-c.out:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			err = c.conn.WriteMessage(websocket.TextMessage, msg)
+			if err = c.conn.WriteMessage(websocket.TextMessage, msg); err == nil {
+				c.sent.Inc()
+			}
 		case <-ping.C:
 			err = c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
 		}
@@ -116,24 +126,41 @@ func (c *wsConn) readPump(handle func(msg []byte)) {
 }
 
 // serveSocket upgrades the request and serves the connection until it ends.
-func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, buffer int, handle func(*wsConn, []byte)) {
+func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, endpoint string, buffer int, handle func(*wsConn, []byte)) {
+	log := s.log.With("endpoint", endpoint, "remote", r.RemoteAddr)
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		log.Debug("websocket upgrade failed", "error", err)
 		return // Upgrade has already replied.
 	}
-	c := &wsConn{conn: conn, out: make(chan []byte, buffer), closing: make(chan struct{})}
+	m := s.metrics.socket(endpoint)
+	c := &wsConn{conn: conn, out: make(chan []byte, buffer), closing: make(chan struct{}), sent: m.out}
 	if !s.track(c) {
 		c.close(websocket.CloseGoingAway, "server shutting down")
 		c.writePump()
 		return
 	}
 	defer s.untrack(c)
+	m.connections.Inc()
+	defer m.connections.Dec()
+	log.Info("websocket connected")
+	start := time.Now()
 
 	written := make(chan struct{})
 	go func() { defer close(written); c.writePump() }()
-	c.readPump(func(msg []byte) { handle(c, msg) })
+	c.readPump(func(msg []byte) {
+		m.in.Inc()
+		handle(c, msg)
+	})
 	c.close(websocket.CloseNormalClosure, "")
 	<-written
+
+	level := slog.LevelInfo
+	if c.code == websocket.ClosePolicyViolation {
+		level = slog.LevelWarn // The client could not keep up.
+	}
+	log.Log(context.Background(), level, "websocket disconnected",
+		"code", c.code, "reason", c.text, durationAttr(time.Since(start)))
 }
 
 // track registers a connection for Close, or reports that it is too late.
@@ -171,7 +198,7 @@ func (s *Server) Close() {
 // handleOrderSocket accepts orders and cancels, and reports on the orders that
 // were entered on the same connection. Orders outlive the connection.
 func (s *Server) handleOrderSocket(w http.ResponseWriter, r *http.Request) {
-	s.serveSocket(w, r, s.cfg.OrderBuffer, func(c *wsConn, msg []byte) {
+	s.serveSocket(w, r, endpointOrders, s.cfg.OrderBuffer, func(c *wsConn, msg []byte) {
 		if err := s.handleOrderMessage(c, msg); err != nil {
 			c.sendError(err)
 		}
@@ -211,7 +238,7 @@ func (s *Server) handleOrderMessage(c *wsConn, msg []byte) *apiError {
 // handleFeedSocket streams the market data channels that the client subscribes to.
 func (s *Server) handleFeedSocket(w http.ResponseWriter, r *http.Request) {
 	var sub *wsConn
-	s.serveSocket(w, r, s.cfg.FeedBuffer, func(c *wsConn, msg []byte) {
+	s.serveSocket(w, r, endpointFeed, s.cfg.FeedBuffer, func(c *wsConn, msg []byte) {
 		sub = c
 		if err := s.handleFeedMessage(c, msg); err != nil {
 			c.sendError(err)

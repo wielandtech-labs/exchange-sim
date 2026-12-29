@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"log/slog"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,7 @@ type Matcher struct {
 	inbox   chan OrderRequest
 	done    chan struct{} // Closed once the matcher has fully stopped
 	metrics *matcherMetrics
+	log     *slog.Logger
 
 	launch    sync.Once // First of Start and Stop wins
 	closeOnce sync.Once
@@ -57,17 +59,19 @@ type Matcher struct {
 // NewMatcher creates a matcher for symbol. Call Start to begin processing.
 // A nil reg disables metric export.
 func NewMatcher(symbol string, inboxSize int, reg prometheus.Registerer) *Matcher {
-	return newMatcher(symbol, inboxSize, defaultOutputBufSize, OverflowBlock, reg)
+	return newMatcher(symbol, inboxSize, defaultOutputBufSize, OverflowBlock, reg, slog.Default())
 }
 
-func newMatcher(symbol string, inboxSize, outputBufSize int, policy OverflowPolicy, reg prometheus.Registerer) *Matcher {
+func newMatcher(symbol string, inboxSize, outputBufSize int, policy OverflowPolicy, reg prometheus.Registerer, log *slog.Logger) *Matcher {
 	book := NewOrderBook(symbol, outputBufSize)
 	book.out.policy = policy
+	inbox := make(chan OrderRequest, inboxSize)
 	return &Matcher{
 		book:    book,
-		inbox:   make(chan OrderRequest, inboxSize),
+		inbox:   inbox,
 		done:    make(chan struct{}),
-		metrics: newMatcherMetrics(symbol, reg),
+		metrics: newMatcherMetrics(symbol, reg, func() int { return len(inbox) }),
+		log:     log.With("symbol", symbol),
 	}
 }
 
@@ -81,18 +85,23 @@ func (m *Matcher) Start(ctx context.Context) {
 	})
 }
 
+// run logs only when it starts and ends. Individual orders are traced by the API,
+// so that logging can never slow matching down.
 func (m *Matcher) run(ctx context.Context) {
+	m.log.Debug("matcher started", "inbox_size", cap(m.inbox))
 	defer m.finish()
 	defer context.AfterFunc(ctx, m.closeInbox)()
 
 	for req := range m.inbox {
 		select {
 		case <-ctx.Done():
+			m.log.Warn("matcher aborted", "discarded_requests", len(m.inbox)+1)
 			return
 		default:
 		}
 		m.process(req)
 	}
+	m.log.Debug("matcher stopped", "trades", m.book.tradeSeq, "resting_orders", len(m.book.orders))
 }
 
 func (m *Matcher) process(req OrderRequest) {
@@ -101,11 +110,15 @@ func (m *Matcher) process(req OrderRequest) {
 	case NewOrder:
 		// Read before add, which may recycle the order.
 		side, typ := req.Order.Side, req.Order.Type
+		trades := m.book.tradeSeq
 		start := time.Now()
 		var status OrderStatus
 		status, res.err = m.book.add(req.Order)
 		m.observe(start)
 		m.metrics.countOrder(side, typ, status)
+		if n := m.book.tradeSeq - trades; n > 0 {
+			m.metrics.trades.Add(float64(n))
+		}
 	case CancelOrder:
 		start := time.Now()
 		res.err = m.book.CancelOrder(req.OrderID)
@@ -120,8 +133,10 @@ func (m *Matcher) process(req OrderRequest) {
 
 func (m *Matcher) observe(start time.Time) {
 	m.metrics.matchLatency.Observe(float64(time.Since(start).Nanoseconds()))
-	m.metrics.bidDepth.Set(float64(m.book.bids.Len()))
-	m.metrics.askDepth.Set(float64(m.book.asks.Len()))
+	bid, _ := m.book.BestBid()
+	ask, _ := m.book.BestAsk()
+	m.metrics.bids.set(m.book.bids.Len(), m.book.bidQty, bid)
+	m.metrics.asks.set(m.book.asks.Len(), m.book.askQty, ask)
 }
 
 // finish runs once, after the last event has been emitted.

@@ -21,6 +21,8 @@ type OrderBook struct {
 	asks   *btree.BTreeG[*PriceLevel] // Sorted ascending (best ask first)
 	orders map[uint64]*Order          // All live orders by ID
 
+	bidQty, askQty int64 // Total resting quantity per side
+
 	tradeSeq  uint64 // Monotonic trade ID counter
 	orderPool sync.Pool
 	probe     PriceLevel // Reusable tree lookup key, avoids an allocation per lookup
@@ -211,6 +213,13 @@ func (ob *OrderBook) opposite(s Side) *btree.BTreeG[*PriceLevel] {
 	return ob.bids
 }
 
+func (ob *OrderBook) restingQty(s Side) *int64 {
+	if s == Buy {
+		return &ob.bidQty
+	}
+	return &ob.askQty
+}
+
 // limitPrice is the worst price an order will trade at.
 func limitPrice(o *Order) int64 {
 	if o.Type != Market {
@@ -266,6 +275,7 @@ func (ob *OrderBook) fill(taker, maker *Order, now int64) {
 	taker.applyFill(price, qty)
 	maker.applyFill(price, qty)
 	level.TotalQty -= qty
+	*ob.restingQty(maker.Side) -= qty
 	if maker.Qty == 0 {
 		ob.removeResting(maker)
 	}
@@ -304,6 +314,7 @@ func (ob *OrderBook) rest(o *Order, now int64) {
 		levels.Set(level)
 	}
 	level.push(o)
+	*ob.restingQty(o.Side) += o.Qty
 	ob.orders[o.ID] = o
 	ob.l2(o.Side, level, now)
 }
@@ -313,6 +324,7 @@ func (ob *OrderBook) rest(o *Order, now int64) {
 func (ob *OrderBook) removeResting(o *Order) {
 	level := o.level
 	level.unlink(o)
+	*ob.restingQty(o.Side) -= o.Qty
 	delete(ob.orders, o.ID)
 	if level.Count == 0 {
 		ob.own(o.Side).Delete(level)
