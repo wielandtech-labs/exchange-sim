@@ -1,0 +1,32 @@
+# Local stack: the exchange, Prometheus and Grafana with the dashboards loaded.
+# Ports are only published on this machine, since nothing here has a login.
+services:
+  exchange:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    environment:
+      EXCHANGE_SYMBOLS: AAPL,MSFT,GOOG,AMZN,BTC-USD,ETH-USD
+    stop_grace_period: 40s # Shutdown has three steps of up to 10 s each.
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/engine-performance.json
+    volumes:
+      - ./deploy/monitoring/grafana/datasource.yaml:/etc/grafana/provisioning/datasources/exchange-sim.yaml:ro
+      - ./deploy/monitoring/grafana/dashboards.yaml:/etc/grafana/provisioning/dashboards/exchange-sim.yaml:ro
+      - ./deploy/monitoring/dashboards:/var/lib/grafana/dashboards:ro

@@ -60,6 +60,10 @@ Three symbols, on a freshly started server for each run.
 | 40K/s | 64 | 39,993 | 329 µs | 1.32 ms | 2.57 ms | 5.79 ms | 14.9 ms |
 | Unlimited | 64 | 54,425 | 1.07 ms | 2.30 ms | 3.68 ms | 6.45 ms | 22.0 ms |
 
+The matching goroutine also has a longer tail here than in process. A Docker Compose
+stack on a different 4-core VM (Intel Xeon at 2.60 GHz, Go 1.23.12), with 6 symbols and
+only 5,000 requests/s, matched 96.9% of requests within 10 µs and 99.4% within 50 µs.
+
 The ceiling on this machine is about 54K requests/s, an eighth of what the engine
 reaches alone, so transport and serialization dominate rather than matching.
 
@@ -99,6 +103,18 @@ trade with each other (`BenchmarkOrderPool`):
 
 The first three keep up to a million orders in the book, so they include cache
 misses and the growth of the order index. The mixed workload keeps a small book.
+
+### Cost of the metrics
+
+`BenchmarkMetricsOverhead` runs the mixed workload directly on the book, and then
+through the matcher's request handling, which times each request and updates the
+Prometheus metrics. Measured on 2026-12-30 on a different 4-core VM (Intel Xeon at
+2.60 GHz, Go 1.27.5), as the median of 8 runs:
+
+| Path | Time |
+| --- | --- |
+| Book alone | 480 ns |
+| With metrics | 654 ns |
 
 ## Methodology
 

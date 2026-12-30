@@ -1,11 +1,14 @@
 package engine
 
 import (
+	"log/slog"
 	"math/rand/v2"
 	"runtime"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 const benchMid = 1_000_000
@@ -83,7 +86,24 @@ func BenchmarkSnapshot50(b *testing.B) { benchmarkSnapshot(b, 50) }
 // mixedWorkload returns a function that sends one request to ob: 60% limit, 20%
 // market, 20% cancel. IDs must count up from 1.
 func mixedWorkload(ob *OrderBook) func(id uint64) {
+	return mixedRequests(ob, func(req OrderRequest) {
+		if req.Type == CancelOrder {
+			_ = ob.CancelOrder(req.OrderID)
+		} else {
+			_ = ob.AddOrder(req.Order)
+		}
+	})
+}
+
+// mixedRequests is mixedWorkload with the requests going to send, which must
+// pass them on to ob.
+func mixedRequests(ob *OrderBook, send func(OrderRequest)) func(id uint64) {
 	rng := rand.New(rand.NewPCG(1, 1))
+	add := func(id uint64, side Side, typ OrderType, price, qty int64) {
+		o := ob.AcquireOrder()
+		o.ID, o.Symbol, o.Side, o.Type, o.Price, o.Qty = id, testSymbol, side, typ, price, qty
+		send(OrderRequest{Type: NewOrder, Order: o})
+	}
 	return func(id uint64) {
 		side := Side(1 + rng.IntN(2))
 		switch p := rng.IntN(10); {
@@ -92,12 +112,12 @@ func mixedWorkload(ob *OrderBook) func(id uint64) {
 			if side == Buy {
 				offset = -offset
 			}
-			benchAdd(ob, id, side, Limit, benchMid+offset, 1+rng.Int64N(100))
+			add(id, side, Limit, benchMid+offset, 1+rng.Int64N(100))
 		case p < 8:
-			benchAdd(ob, id, side, Market, 0, 1+rng.Int64N(100))
+			add(id, side, Market, 0, 1+rng.Int64N(100))
 		default:
 			// Recent IDs, so that a realistic share are still resting.
-			_ = ob.CancelOrder(id - min(id, 1+rng.Uint64N(100)))
+			send(OrderRequest{Type: CancelOrder, OrderID: id - min(id, 1+rng.Uint64N(100))})
 		}
 	}
 }
@@ -171,4 +191,22 @@ func BenchmarkRestingOrderMemory(b *testing.B) {
 		b.ReportMetric(float64(heap()-before)/(1<<20), "MB/1M-orders")
 		runtime.KeepAlive(ob)
 	}
+}
+
+// BenchmarkMetricsOverhead runs the mixed workload directly on a book and through
+// Matcher.process, which adds the latency histogram, counters and gauges.
+func BenchmarkMetricsOverhead(b *testing.B) {
+	b.Run("book", func(b *testing.B) {
+		request := mixedWorkload(newBenchBook())
+		for i := range b.N {
+			request(uint64(i + 1))
+		}
+	})
+	b.Run("matcher", func(b *testing.B) {
+		m := newMatcher(testSymbol, 1, 0, OverflowDrop, prometheus.NewRegistry(), slog.Default())
+		request := mixedRequests(m.book, m.process)
+		for i := range b.N {
+			request(uint64(i + 1))
+		}
+	})
 }

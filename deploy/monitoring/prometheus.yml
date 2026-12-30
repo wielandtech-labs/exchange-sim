@@ -1,0 +1,7 @@
+# For compose.yaml. On Kubernetes, the chart's ServiceMonitor does this.
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: exchange-sim
+    static_configs:
+      - targets: ["exchange:8081"]
