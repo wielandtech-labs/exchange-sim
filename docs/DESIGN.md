@@ -168,18 +168,27 @@ the cost of generating the load.
 
 ## 9. What observability costs
 
-**Decision.** The matcher records a latency histogram, counters and gauges for each
-request. Nothing on that path logs.
+**Decision.** The matcher times and counts every request in plain variables that only its
+goroutine writes. It publishes them to atomics, which scrapes read, whenever its inbox is
+empty and at least every 64 requests. Nothing on that path logs.
 
-**Why.** Prometheus counters and histograms are updated with atomic operations. The
-labeled series are looked up once at startup, because that lookup takes a lock. The inbox
-length and the runtime metrics are only read when Prometheus scrapes them.
+**Why.** Updating Prometheus counters, gauges and histograms directly takes about ten
+atomic writes per request. Only one goroutine writes these values, so they do not need
+that until something reads them. The inbox length and the runtime metrics are only read
+when Prometheus scrapes them.
 
 **Cost.** `BenchmarkMetricsOverhead` runs the mixed workload with and without the matcher's
-instrumentation, which includes reading the clock twice. It adds about 170 ns to a
-480 ns operation, or 36%. That is a large share of the matching itself, but small next
-to the 13.5 µs median of a request through the engine. Sampling one request in N would
-reduce it, at the price of missing rare slow requests.
+instrumentation. Under load it adds 61 ns to a 293 ns operation, or 21%, against 154 ns
+when every request updated Prometheus directly. An idle matcher adds 133 ns, but about half
+of that comes after the request is answered. What is left is mostly the clock: the book
+needs one reading per request anyway, and measuring the duration takes a second.
+
+- *Staleness.* A scrape can miss up to 63 requests while the matcher is busy, or for as
+  long as a full output channel blocks it. The inbox length is always current.
+- *Consistency.* A scrape that overlaps a publish can mix values from before and after it.
+  A histogram's count always matches its buckets, but its sum can be slightly off.
+- *Sampling.* Timing one request in N would remove most of the clock cost too, at the price
+  of missing rare slow requests.
 
 ## 10. One replica is one exchange
 

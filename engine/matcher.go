@@ -106,41 +106,36 @@ func (m *Matcher) run(ctx context.Context) {
 
 func (m *Matcher) process(req OrderRequest) {
 	var res outcome
+	// The book shares this clock reading, so timing a request adds only one more.
+	start := time.Now()
 	switch req.Type {
 	case NewOrder:
 		// Read before add, which may recycle the order.
 		side, typ := req.Order.Side, req.Order.Type
-		trades := m.book.tradeSeq
-		start := time.Now()
 		var status OrderStatus
-		status, res.err = m.book.add(req.Order)
-		m.observe(start)
+		status, res.err = m.book.add(req.Order, start.UnixNano())
+		m.metrics.observeLatency(time.Since(start))
 		m.metrics.countOrder(side, typ, status)
-		if n := m.book.tradeSeq - trades; n > 0 {
-			m.metrics.trades.Add(float64(n))
-		}
 	case CancelOrder:
-		start := time.Now()
-		res.err = m.book.CancelOrder(req.OrderID)
-		m.observe(start)
+		res.err = m.book.cancel(req.OrderID, start.UnixNano())
+		m.metrics.observeLatency(time.Since(start))
 	case snapshotRequest:
 		res.snapshot = m.book.Snapshot(req.depth)
 	}
 	if req.reply != nil {
 		req.reply <- res
 	}
-}
-
-func (m *Matcher) observe(start time.Time) {
-	m.metrics.matchLatency.Observe(float64(time.Since(start).Nanoseconds()))
-	bid, _ := m.book.BestBid()
-	ask, _ := m.book.BestAsk()
-	m.metrics.bids.set(m.book.bids.Len(), m.book.bidQty, bid)
-	m.metrics.asks.set(m.book.asks.Len(), m.book.askQty, ask)
+	// Publishing whenever the inbox is empty keeps scrapes exact while the matcher
+	// is idle. Under load, the cost is spread over many requests.
+	m.metrics.unpublished++
+	if m.metrics.unpublished >= publishEvery || len(m.inbox) == 0 {
+		m.metrics.publish(m.book)
+	}
 }
 
 // finish runs once, after the last event has been emitted.
 func (m *Matcher) finish() {
+	m.metrics.publish(m.book) // An aborted run can leave some unpublished.
 	close(m.book.Trades)
 	close(m.book.ExecRpts)
 	close(m.book.L2Updates)

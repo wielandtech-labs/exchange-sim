@@ -76,14 +76,14 @@ func (ob *OrderBook) releaseOrder(o *Order) {
 // The book takes ownership of o, whether or not an error is returned, and
 // recycles it once terminal. Callers must not touch o afterwards.
 func (ob *OrderBook) AddOrder(o *Order) error {
-	_, err := ob.add(o)
+	_, err := ob.add(o, time.Now().UnixNano())
 	return err
 }
 
-// add implements AddOrder and also returns the order's status after processing,
-// which the caller can no longer read from the recycled order.
-func (ob *OrderBook) add(o *Order) (OrderStatus, error) {
-	now := time.Now().UnixNano()
+// add implements AddOrder at time now, in Unix nanoseconds. It also returns the
+// order's status after processing, which the caller can no longer read from the
+// recycled order.
+func (ob *OrderBook) add(o *Order, now int64) (OrderStatus, error) {
 	if o.Timestamp == 0 {
 		o.Timestamp = now
 	}
@@ -144,11 +144,15 @@ func (ob *OrderBook) accept(o *Order) error {
 // CancelOrder removes an order from the book.
 // Returns ErrOrderNotFound if the order doesn't exist or is already terminal.
 func (ob *OrderBook) CancelOrder(orderID uint64) error {
+	return ob.cancel(orderID, time.Now().UnixNano())
+}
+
+// cancel implements CancelOrder at time now, in Unix nanoseconds.
+func (ob *OrderBook) cancel(orderID uint64, now int64) error {
 	o, ok := ob.orders[orderID]
 	if !ok {
 		return ErrOrderNotFound
 	}
-	now := time.Now().UnixNano()
 	level := o.level
 	ob.removeResting(o)
 

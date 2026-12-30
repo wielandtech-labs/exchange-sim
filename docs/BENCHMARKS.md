@@ -109,12 +109,24 @@ misses and the growth of the order index. The mixed workload keeps a small book.
 `BenchmarkMetricsOverhead` runs the mixed workload directly on the book, and then
 through the matcher's request handling, which times each request and updates the
 Prometheus metrics. Measured on 2026-12-30 on a different 4-core VM (Intel Xeon at
-2.60 GHz, Go 1.27.5), as the median of 8 runs:
+2.30 GHz, Go 1.27.5), as the median of 8 runs that alternated between the two versions:
 
-| Path | Time |
-| --- | --- |
-| Book alone | 480 ns |
-| With metrics | 654 ns |
+| Path | Time | Added |
+| --- | --- | --- |
+| Book alone | 293 ns | |
+| Previous version, which updated Prometheus on every request | 447 ns | 154 ns (53%) |
+| Now, with more requests waiting | 354 ns | 61 ns (21%) |
+| Now, with an empty inbox | 426 ns | 133 ns (45%) |
+
+With an empty inbox the matcher publishes its metrics after every request, once the
+answer is out and nothing is waiting. With a backlog it publishes every 64 requests.
+Most of the remaining 61 ns is reading the clock when a request finishes (27 ns) and
+request handling that is not about metrics.
+
+The end-to-end throughput did not change measurably: four alternating 4 s runs of each
+version gave medians of 579K/s before and 584K/s after with 10 symbols, and 676K/s and
+679K/s with one, while runs of the same version differed by up to 14%. This VM is
+faster than the one behind the tables above, so compare these only with each other.
 
 ## Methodology
 

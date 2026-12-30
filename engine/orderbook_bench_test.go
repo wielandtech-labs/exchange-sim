@@ -194,7 +194,8 @@ func BenchmarkRestingOrderMemory(b *testing.B) {
 }
 
 // BenchmarkMetricsOverhead runs the mixed workload directly on a book and through
-// Matcher.process, which adds the latency histogram, counters and gauges.
+// Matcher.process, which adds the metrics. It publishes them after every request
+// if the inbox is empty (idle), but only now and then if more are waiting (busy).
 func BenchmarkMetricsOverhead(b *testing.B) {
 	b.Run("book", func(b *testing.B) {
 		request := mixedWorkload(newBenchBook())
@@ -202,11 +203,16 @@ func BenchmarkMetricsOverhead(b *testing.B) {
 			request(uint64(i + 1))
 		}
 	})
-	b.Run("matcher", func(b *testing.B) {
+	matcher := func(b *testing.B, queued int) {
 		m := newMatcher(testSymbol, 1, 0, OverflowDrop, prometheus.NewRegistry(), slog.Default())
+		for range queued {
+			m.inbox <- OrderRequest{} // Never received.
+		}
 		request := mixedRequests(m.book, m.process)
 		for i := range b.N {
 			request(uint64(i + 1))
 		}
-	})
+	}
+	b.Run("busy", func(b *testing.B) { matcher(b, 1) })
+	b.Run("idle", func(b *testing.B) { matcher(b, 0) })
 }
