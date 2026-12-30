@@ -150,9 +150,9 @@ func TestExchangeRouting(t *testing.T) {
 	assert.Equal(t, fill{buy, sell, 100, 4, Buy}, fills(out.trades)[0])
 	assert.Zero(t, ex.Dropped())
 
-	orders := ex.matchers["AAPL"].metrics.orderCount
-	assert.InDelta(t, 1, testutil.ToFloat64(orders[Sell][Limit][New]), 0)
-	assert.InDelta(t, 1, testutil.ToFloat64(orders[Buy][IOC][Filled]), 0)
+	orders := &ex.matchers["AAPL"].metrics.orders
+	assert.EqualValues(t, 1, orders[Sell][Limit][New].published.Load())
+	assert.EqualValues(t, 1, orders[Buy][IOC][Filled].published.Load())
 	n, err := testutil.GatherAndCount(reg, "exchange_matching_latency_nanoseconds")
 	require.NoError(t, err)
 	assert.Equal(t, 2, n, "one histogram per symbol")
@@ -205,6 +205,85 @@ exchange_inbox_length{symbol="MSFT"} 0
 exchange_trades_total{symbol="AAPL"} 2
 exchange_trades_total{symbol="MSFT"} 0
 `), "exchange_best_price", "exchange_book_depth", "exchange_book_total_qty", "exchange_inbox_length", "exchange_trades_total"))
+}
+
+// A busy matcher publishes in batches. Whatever empties the inbox must publish
+// the rest, even a request that is not counted itself.
+func TestMetricsPublishing(t *testing.T) {
+	m := newMatcher(testSymbol, 1, 0, OverflowDrop, nil, slog.Default())
+	add := func(id uint64) {
+		m.process(OrderRequest{Type: NewOrder, Order: newOrder(limit(id, Buy, 100, 1))})
+	}
+	counted := func() int64 { return m.metrics.orders[Buy][Limit][New].published.Load() }
+
+	m.inbox <- OrderRequest{}
+	for id := range uint64(publishEvery - 1) {
+		add(id + 1)
+	}
+	assert.Zero(t, counted())
+	add(publishEvery)
+	assert.EqualValues(t, publishEvery, counted())
+	assert.EqualValues(t, publishEvery, m.metrics.bids.totalQty.published.Load())
+	add(publishEvery + 1)
+	assert.EqualValues(t, publishEvery, counted())
+
+	<-m.inbox
+	m.process(OrderRequest{Type: snapshotRequest})
+	assert.EqualValues(t, publishEvery+1, counted())
+
+	m.inbox <- OrderRequest{}
+	add(publishEvery + 2)
+	m.finish() // As when the run is aborted with requests still queued.
+	assert.EqualValues(t, publishEvery+2, counted())
+}
+
+func TestMatchingLatencyMetric(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMatcher(testSymbol, 1, reg)
+	for _, ns := range []time.Duration{100, 101, 500, 100_000, 100_001} {
+		m.metrics.observeLatency(ns)
+	}
+	m.metrics.publish(m.book)
+	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP exchange_matching_latency_nanoseconds Time to process one matcher request, in nanoseconds.
+# TYPE exchange_matching_latency_nanoseconds histogram
+exchange_matching_latency_nanoseconds_bucket{symbol="AAPL",le="100"} 1
+exchange_matching_latency_nanoseconds_bucket{symbol="AAPL",le="500"} 3
+exchange_matching_latency_nanoseconds_bucket{symbol="AAPL",le="1000"} 3
+exchange_matching_latency_nanoseconds_bucket{symbol="AAPL",le="5000"} 3
+exchange_matching_latency_nanoseconds_bucket{symbol="AAPL",le="10000"} 3
+exchange_matching_latency_nanoseconds_bucket{symbol="AAPL",le="50000"} 3
+exchange_matching_latency_nanoseconds_bucket{symbol="AAPL",le="100000"} 4
+exchange_matching_latency_nanoseconds_bucket{symbol="AAPL",le="+Inf"} 5
+exchange_matching_latency_nanoseconds_sum{symbol="AAPL"} 200702
+exchange_matching_latency_nanoseconds_count{symbol="AAPL"} 5
+`), "exchange_matching_latency_nanoseconds"))
+}
+
+// Scrapes run concurrently with matching, which the race detector checks.
+func TestScrapeWhileMatching(t *testing.T) {
+	const orders = 5000
+	reg := prometheus.NewRegistry()
+	m := newMatcher(testSymbol, orders, 0, OverflowDrop, reg, slog.Default())
+	for id := range uint64(orders) {
+		require.NoError(t, m.Submit(OrderRequest{Type: NewOrder, Order: newOrder(limit(id+1, Buy, 100, 1))}))
+	}
+	m.Start(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		m.Stop()
+	}()
+	for running := true; running; {
+		select {
+		case <-stopped:
+			running = false
+		default:
+		}
+		_, err := reg.Gather()
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, orders, m.metrics.orders[Buy][Limit][New].published.Load())
 }
 
 func TestInboxLengthMetric(t *testing.T) {
