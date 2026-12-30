@@ -125,7 +125,7 @@ request handling that is not about metrics.
 
 The end-to-end throughput did not change measurably: four alternating 4 s runs of each
 version gave medians of 579K/s before and 584K/s after with 10 symbols, and 676K/s and
-679K/s with one, while runs of the same version differed by up to 13%. This VM is
+679K/s with one, while runs of the same version differed by up to 14%. This VM is
 faster than the one behind the tables above, so compare these only with each other.
 
 ## Methodology
