@@ -107,7 +107,7 @@ thread that has no CPU. A trace of the kernel scheduler showed two reasons:
   compete for the same four cores.
 
 **Fix.** The server cannot shorten such a wait, only run into it less often. It now
-allocates about 60% less under this load, and lets the heap grow to 5 times the live data
+allocates about two thirds less under this load, and lets the heap grow to 5 times the live data
 instead of 2 (`GOGC=400`), so it collects about a tenth as often. The cost is memory.
 
 **What remains.** A pause can still exceed 1 ms if a collection coincides with a stall. On
