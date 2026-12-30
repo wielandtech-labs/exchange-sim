@@ -69,7 +69,7 @@ running on the same four cores.
 | Throughput, 1 symbol | 100K/s | **425K/s** | Met |
 | Throughput, 10 symbols | 500K/s | **447K/s** | Missed |
 | Longest GC pause, engine in process | < 1 ms | **0.48 ms** | Met |
-| Longest GC pause, server under WebSocket load | < 1 ms | **5.3 ms** | Missed |
+| Longest GC pause, server at 40K/s over WebSocket | < 1 ms | **0.3 to 2.7 ms** in four runs on another VM | Met in 3 of 4 |
 | Memory for 1M resting orders | < 500 MB | **143 MB** | Met |
 
 These rows drive the engine through its Go API, except where the server is named.

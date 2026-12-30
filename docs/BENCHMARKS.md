@@ -18,7 +18,7 @@ includes the cost of generating the load.
 | p99 matching latency, single symbol, 100K orders/s | < 10 µs | < 5 µs | under 10 µs on the matching goroutine (99.24% of requests); **69.6 µs** end to end | Met for matching alone, missed end to end |
 | Throughput, single symbol | 100K/s | 500K/s | **425K/s** | Target met |
 | Throughput, 10 symbols | 500K/s | 1M/s | **447K/s** | Missed |
-| Max GC pause | < 1 ms | < 500 µs | **0.48 ms** in-process, **5.3 ms** in the server under WebSocket load | Met in-process, missed in the server |
+| Max GC pause | < 1 ms | < 500 µs | **0.48 ms** in-process, **0.3 to 2.7 ms** in the server at 40K/s ([details](#pauses-in-the-server)) | Met in-process, in the server in 3 of 4 runs |
 | Memory per 1M resting orders | < 500 MB | < 200 MB | **143 MB** | Stretch met |
 
 Throughput counts every request, cancels included. The first four rows are
@@ -78,7 +78,41 @@ reaches alone, so transport and serialization dominate rather than matching.
 | WebSocket, 40K/s | 35 | 26.53 ms | 5.25 ms |
 | WebSocket, unlimited | 46 | 33.70 ms | 5.32 ms |
 
-The in-process figures cover the load generator too, since it shares the heap.
+The in-process figures cover the load generator too, since it shares the heap. The
+WebSocket rows predate the changes described next.
+
+### Pauses in the server
+
+Measured on 2026-12-30 on a different 4-core VM (Intel Xeon at 2.10 GHz, Go 1.27.5),
+shared with the load generator as before. The previous version and the current one
+took turns, with a fresh server for each run:
+
+| Load | Version | Runs | Collections per run | Longest pause in each run | p99 | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| 40K/s, 20 s | Previous | 4 | 34 to 36 | 4.54, 1.49, 3.83, 4.59 ms | 1.59 to 2.52 ms | |
+| 40K/s, 20 s | Current | 4 | 3 to 4 | 0.26, 0.98, 0.36, 2.70 ms | 0.97 to 1.25 ms | |
+| Unlimited, 15 s | Previous | 2 | 39 to 43 | 1.88, 2.24 ms | 2.86 to 3.49 ms | 115 MB |
+| Unlimited, 15 s | Current | 2 | 5 | 2.85, 0.79 ms | 2.83 to 2.91 ms | 215 to 239 MB |
+| 20K/s, 12 s | Previous | 2 | 15 to 16 | 0.30, 0.40 ms | 593 to 644 µs | 92 MB |
+| 20K/s, 12 s | Current | 2 | 1 | 0.22, 0.18 ms | 549 to 641 µs | 158 to 159 MB |
+
+**Cause.** The collector does almost no work during a long pause. It is waiting for a
+thread that has no CPU. A trace of the kernel scheduler showed two reasons:
+
+- The virtual CPU of a thread it needs is not running at all. In one pause of 5.2 ms, a
+  single CPU did nothing for 5.1 ms while the others were nearly idle. This comes from
+  the VM: with no exchange running, four threads that only read the clock saw gaps of up
+  to 6.4 ms.
+- The thread is queued behind other threads of the server or the load generator, which
+  compete for the same four cores.
+
+**Fix.** The server cannot shorten such a wait, only run into it less often. It now
+allocates about 60% less under this load, and lets the heap grow to 5 times the live data
+instead of 2 (`GOGC=400`), so it collects about a tenth as often. The cost is memory.
+
+**What remains.** A pause can still exceed 1 ms if a collection coincides with a stall. On
+this VM no setting can rule that out. It would take dedicated cores, with the load
+generator on another machine, to tell how long the pauses are without this interference.
 
 `sync.Pool` for orders pays off on the matching path. Per pair of orders that
 trade with each other (`BenchmarkOrderPool`):

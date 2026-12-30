@@ -49,6 +49,12 @@ spec:
                 resourceFieldRef:
                   containerName: exchange
                   resource: limits.cpu
+            # Collect more often as the heap nears the container's limit, not after the server is killed.
+            - name: GOMEMLIMIT
+              valueFrom:
+                resourceFieldRef:
+                  containerName: exchange
+                  resource: limits.memory
           ports:
             - name: http
               containerPort: 8080

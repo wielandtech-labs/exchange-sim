@@ -26,8 +26,11 @@ func Levels(entries []engine.L2Entry) []Level {
 }
 
 // FormatTime renders a UnixNano timestamp as UTC with microseconds.
-func FormatTime(ns int64) string {
-	return time.Unix(0, ns).UTC().Format("2006-01-02T15:04:05.000000Z")
+func FormatTime(ns int64) string { return string(AppendTime(nil, ns)) }
+
+// AppendTime appends what FormatTime returns to b.
+func AppendTime(b []byte, ns int64) []byte {
+	return time.Unix(0, ns).UTC().AppendFormat(b, "2006-01-02T15:04:05.000000Z")
 }
 
 // bookView is a copy of one symbol's book, rebuilt from its L2 updates.

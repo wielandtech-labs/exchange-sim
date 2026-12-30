@@ -1,10 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -109,19 +112,25 @@ func (c *wsConn) writePump() {
 	}
 }
 
-// readPump passes each incoming message to handle until the connection fails.
+// readPump passes each incoming message to handle until the connection fails. The
+// message is only valid during the call, because its buffer is reused.
 func (c *wsConn) readPump(handle func(msg []byte)) {
 	c.conn.SetReadLimit(maxBodyBytes)
 	extend := func(string) error { return c.conn.SetReadDeadline(time.Now().Add(pongWait)) }
 	_ = extend("")
 	c.conn.SetPongHandler(extend)
+	var buf bytes.Buffer
 	for {
-		_, msg, err := c.conn.ReadMessage()
+		_, r, err := c.conn.NextReader()
 		if err != nil {
 			return
 		}
+		buf.Reset()
+		if _, err := buf.ReadFrom(r); err != nil {
+			return
+		}
 		_ = extend("")
-		handle(msg)
+		handle(buf.Bytes())
 	}
 }
 
@@ -272,35 +281,48 @@ func (s *Server) handleFeedMessage(c *wsConn, msg []byte) *apiError {
 	return nil
 }
 
-type reportMessage struct {
-	Type      string `json:"type"`
-	OrderID   uint64 `json:"order_id"`
-	Symbol    string `json:"symbol"`
-	Side      string `json:"side"`
-	Status    string `json:"status"`
-	FilledQty int64  `json:"filled_qty"`
-	AvgFillPx string `json:"avg_fill_px,omitempty"` // Absent until the first fill
-	TradeID   uint64 `json:"trade_id,omitempty"`    // Present if this report is from a fill
-	Timestamp string `json:"timestamp"`
+// encodeReport builds the JSON by hand, in a single allocation. Reports are the most
+// frequent message by far, and json.Marshal made them half of all the garbage.
+func encodeReport(r engine.ExecutionReport) []byte {
+	var buf [256]byte // On the stack; fits any report, unless the symbol is very long.
+	b := buf[:0]
+	b = append(b, `{"type":"exec_report","order_id":`...)
+	b = strconv.AppendUint(b, r.OrderID, 10)
+	b = append(b, `,"symbol":`...)
+	b = appendString(b, r.Symbol)
+	b = append(b, `,"side":"`...)
+	b = append(b, r.Side.String()...)
+	b = append(b, `","status":"`...)
+	b = append(b, r.Status.String()...)
+	b = append(b, `","filled_qty":`...)
+	b = strconv.AppendInt(b, r.FilledQty, 10)
+	if r.FilledQty > 0 {
+		b = append(b, `,"avg_fill_px":"`...)
+		b = append(b, engine.FormatPrice(r.AvgFillPx)...)
+		b = append(b, '"')
+	}
+	if r.TradeID != 0 { // From a fill
+		b = append(b, `,"trade_id":`...)
+		b = strconv.AppendUint(b, r.TradeID, 10)
+	}
+	b = append(b, `,"timestamp":"`...)
+	b = feed.AppendTime(b, r.Timestamp)
+	b = append(b, `"}`...)
+	return bytes.Clone(b)
 }
 
-func encodeReport(r engine.ExecutionReport) []byte {
-	m := reportMessage{
-		Type:      "exec_report",
-		OrderID:   r.OrderID,
-		Symbol:    r.Symbol,
-		Side:      r.Side.String(),
-		Status:    r.Status.String(),
-		FilledQty: r.FilledQty,
-		TradeID:   r.TradeID,
-		Timestamp: feed.FormatTime(r.Timestamp),
+// appendString appends s as a JSON string.
+func appendString(b []byte, s string) []byte {
+	for i := range len(s) {
+		if c := s[i]; c < ' ' || c > '~' || strings.IndexByte(`"\<>&`, c) >= 0 {
+			quoted, err := json.Marshal(s)
+			if err != nil {
+				panic(err) // Impossible for a string.
+			}
+			return append(b, quoted...)
+		}
 	}
-	if r.FilledQty > 0 {
-		m.AvgFillPx = engine.FormatPrice(r.AvgFillPx)
-	}
-	msg, err := json.Marshal(m)
-	if err != nil {
-		panic(err) // Impossible for a plain struct.
-	}
-	return msg
+	b = append(b, '"')
+	b = append(b, s...)
+	return append(b, '"')
 }

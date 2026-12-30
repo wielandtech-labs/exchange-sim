@@ -87,9 +87,12 @@ submitted, and nothing else may hold a pointer to it afterwards. This is why the
 emits events as values that copy what they need.
 
 The pool does not make garbage collection disappear. The engine alone stays under the 1 ms
-target with a longest pause of 0.48 ms, but the full server reached 5.3 ms under WebSocket
-load. The server also allocates for every JSON message it reads and writes, but the cause
-of the long pauses has not been profiled.
+target with a longest pause of 0.48 ms, but the full server also allocates for the messages
+it reads and writes, and its pauses reached 5 ms. Those were spent waiting for threads that
+had no CPU, so the remedy was to collect less often: read buffers are reused, execution
+reports are encoded by hand, and the heap may grow to 5 times the live data. In four runs
+at 40K requests/s, the longest pause was then 0.26 to 2.70 ms, with about twice the memory in
+use at peak. [BENCHMARKS.md](BENCHMARKS.md#pauses-in-the-server) has the analysis.
 
 ## 5. Bounded queues everywhere
 
