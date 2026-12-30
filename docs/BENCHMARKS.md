@@ -147,3 +147,7 @@ go test -run '^$' -bench . -benchmem ./engine
 ```
 
 `bin/loadtest -h` lists all options. `-json report.json` also writes the report as JSON.
+
+CI fails when the p99 of the mixed workload is more than 10% worse than on the
+previous commit of `main`, both measured in the same job. To run that check here:
+`scripts/bench-regression.sh origin/main`.

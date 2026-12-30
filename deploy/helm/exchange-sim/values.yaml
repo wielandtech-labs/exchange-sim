@@ -1,0 +1,52 @@
+# Order books live in memory and are not shared between pods, so each replica is
+# a separate exchange. Clients that must trade with each other need one replica.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/wielandtech-labs/exchange-sim
+  # CI also pushes a tag per commit (sha-<commit>); use one for repeatable deployments.
+  tag: latest
+
+exchange:
+  symbols: ["AAPL", "MSFT", "GOOG", "AMZN", "BTC-USD", "ETH-USD"]
+  inboxSize: 65536
+  outputBufSize: 16384
+  # HTTP limits per client IP. Behind an ingress, all clients share the ingress's IP.
+  rateLimitRPS: 1000
+  rateLimitBurst: 100
+  logLevel: info # debug, info, warn or error
+  logFormat: json # json or text
+
+resources:
+  requests:
+    cpu: "2"
+    memory: "2Gi"
+  limits:
+    cpu: "4"
+    memory: "4Gi"
+
+monitoring:
+  enabled: true
+  # Created only on clusters that have the Prometheus Operator's ServiceMonitor type.
+  serviceMonitor: true
+  # Extra labels, for a Prometheus that selects monitors by label. A default
+  # kube-prometheus-stack install needs {release: <its release name>}.
+  serviceMonitorLabels: {}
+  # ConfigMap for Grafana's dashboard sidecar, which finds it by the label grafana_dashboard.
+  grafanaDashboards: true
+
+# Off by default: added pods are separate exchanges with their own books (see replicaCount).
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: exchange-sim.local
+      paths: ["/api/v1"] # The API port also serves /metrics, which this keeps internal.
+  tls: []

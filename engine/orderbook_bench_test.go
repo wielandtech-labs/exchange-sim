@@ -3,7 +3,9 @@ package engine
 import (
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"testing"
+	"time"
 )
 
 const benchMid = 1_000_000
@@ -78,13 +80,12 @@ func BenchmarkSnapshot10(b *testing.B) { benchmarkSnapshot(b, 10) }
 
 func BenchmarkSnapshot50(b *testing.B) { benchmarkSnapshot(b, 50) }
 
-// BenchmarkMixedWorkload runs 60% limit, 20% market, 20% cancel.
-func BenchmarkMixedWorkload(b *testing.B) {
-	ob := newBenchBook()
+// mixedWorkload returns a function that sends one request to ob: 60% limit, 20%
+// market, 20% cancel. IDs must count up from 1.
+func mixedWorkload(ob *OrderBook) func(id uint64) {
 	rng := rand.New(rand.NewPCG(1, 1))
-	b.ReportAllocs()
-	for i := range b.N {
-		id, side := uint64(i+1), Side(1+rng.IntN(2))
+	return func(id uint64) {
+		side := Side(1 + rng.IntN(2))
 		switch p := rng.IntN(10); {
 		case p < 6:
 			offset := rng.Int64N(20) * 100
@@ -99,6 +100,32 @@ func BenchmarkMixedWorkload(b *testing.B) {
 			_ = ob.CancelOrder(id - min(id, 1+rng.Uint64N(100)))
 		}
 	}
+}
+
+// BenchmarkMixedWorkload runs 60% limit, 20% market, 20% cancel.
+func BenchmarkMixedWorkload(b *testing.B) {
+	request := mixedWorkload(newBenchBook())
+	b.ReportAllocs()
+	for i := range b.N {
+		request(uint64(i + 1))
+	}
+}
+
+// BenchmarkMixedWorkloadP99 times each request of the mixed workload and reports
+// the 99th percentile, which CI compares with the base commit's. Its ns/op
+// includes the cost of reading the clock.
+func BenchmarkMixedWorkloadP99(b *testing.B) {
+	request := mixedWorkload(newBenchBook())
+	latencies := make([]time.Duration, b.N)
+	b.ResetTimer()
+	for i := range b.N {
+		start := time.Now()
+		request(uint64(i + 1))
+		latencies[i] = time.Since(start)
+	}
+	b.StopTimer()
+	slices.Sort(latencies)
+	b.ReportMetric(float64(latencies[b.N*99/100]), "p99-ns")
 }
 
 // BenchmarkOrderPool compares taking orders from the book's pool with allocating

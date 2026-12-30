@@ -1,0 +1,16 @@
+{{- if and .Values.monitoring.enabled .Values.monitoring.grafanaDashboards }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "exchange-sim.fullname" . }}-dashboards
+  labels:
+    {{- include "exchange-sim.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+data:
+  {{- /* dashboards/ links to deploy/monitoring/dashboards */}}
+  {{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
+  {{ base $path }}: |- {{- $.Files.Get $path | trim | nindent 4 }}
+  {{- else }}
+  {{- fail "no dashboards found; the chart's dashboards link is broken" }}
+  {{- end }}
+{{- end }}
