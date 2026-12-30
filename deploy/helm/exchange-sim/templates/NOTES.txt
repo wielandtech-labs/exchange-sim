@@ -1,0 +1,18 @@
+exchange-sim is starting. To reach its API from this machine:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "exchange-sim.fullname" . }} 8080
+  curl http://localhost:8080/api/v1/symbols
+
+To load test it from inside the cluster:
+
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "exchange-sim.fullname" . }} -- /loadtest
+{{- if and .Values.monitoring.enabled .Values.monitoring.serviceMonitor (not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor")) }}
+
+NOTE: This cluster has no ServiceMonitor type, so none was created. Install the
+Prometheus Operator and upgrade this release to have Prometheus scrape it.
+{{- end }}
+{{- if or .Values.autoscaling.enabled (gt (int .Values.replicaCount) 1) }}
+
+WARNING: Every replica is a separate exchange with its own order books. Orders
+sent to different replicas never match.
+{{- end }}

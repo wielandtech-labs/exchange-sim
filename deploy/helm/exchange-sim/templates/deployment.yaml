@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "exchange-sim.fullname" . }}
+  labels: {{- include "exchange-sim.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  # A rolling update would briefly split clients between the old and new pods' books.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {{- include "exchange-sim.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "exchange-sim.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      # Shutdown has three steps of up to 10 s each.
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: exchange
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          env:
+            - name: EXCHANGE_SYMBOLS
+              value: {{ required "exchange.symbols must not be empty" (join "," .Values.exchange.symbols) | quote }}
+            - name: EXCHANGE_INBOX_SIZE
+              value: {{ .Values.exchange.inboxSize | int64 | quote }}
+            - name: EXCHANGE_OUTPUT_BUF_SIZE
+              value: {{ .Values.exchange.outputBufSize | int64 | quote }}
+            - name: RATE_LIMIT_RPS
+              value: {{ .Values.exchange.rateLimitRPS | quote }}
+            - name: RATE_LIMIT_BURST
+              value: {{ .Values.exchange.rateLimitBurst | int64 | quote }}
+            - name: LOG_LEVEL
+              value: {{ .Values.exchange.logLevel | quote }}
+            - name: LOG_FORMAT
+              value: {{ .Values.exchange.logFormat | quote }}
+            # Go 1.23 sizes itself to the node rather than the CPU limit, and is then throttled.
+            - name: GOMAXPROCS
+              valueFrom:
+                resourceFieldRef:
+                  containerName: exchange
+                  resource: limits.cpu
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 8081
+          startupProbe:
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 1
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
