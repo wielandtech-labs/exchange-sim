@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -467,4 +468,45 @@ func TestOrderStoreForgetsOldestTerminal(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []uint64{1, 5, 6}, kept)
+}
+
+// The hand-written encoder must produce exactly what json.Marshal would.
+func TestEncodeReport(t *testing.T) {
+	type message struct {
+		Type      string `json:"type"`
+		OrderID   uint64 `json:"order_id"`
+		Symbol    string `json:"symbol"`
+		Side      string `json:"side"`
+		Status    string `json:"status"`
+		FilledQty int64  `json:"filled_qty"`
+		AvgFillPx string `json:"avg_fill_px,omitempty"`
+		TradeID   uint64 `json:"trade_id,omitempty"`
+		Timestamp string `json:"timestamp"`
+	}
+	base := engine.ExecutionReport{OrderID: 7, Symbol: "BTC-USD", Side: engine.Buy, Status: engine.New, Timestamp: 1_700_000_000_123_456_789}
+	fill := base
+	fill.Side, fill.Status, fill.FilledQty, fill.AvgFillPx, fill.TradeID = engine.Sell, engine.PartiallyFilled, 5, 1_502_500, 9
+	largest := engine.ExecutionReport{
+		OrderID: math.MaxUint64, Symbol: "SYM", Side: engine.Sell, Status: engine.PartiallyFilled,
+		FilledQty: math.MaxInt64, AvgFillPx: math.MaxInt64, TradeID: math.MaxUint64, Timestamp: math.MaxInt64,
+	}
+	reports := []engine.ExecutionReport{base, fill, largest}
+	for _, symbol := range []string{"", `a"b\c`, "<&>", "é\x00\xff\u2028"} {
+		r := fill
+		r.Symbol = symbol
+		reports = append(reports, r)
+	}
+	for _, r := range reports {
+		m := message{
+			Type: "exec_report", OrderID: r.OrderID, Symbol: r.Symbol, Side: r.Side.String(), Status: r.Status.String(),
+			FilledQty: r.FilledQty, TradeID: r.TradeID, Timestamp: feed.FormatTime(r.Timestamp),
+		}
+		if r.FilledQty > 0 {
+			m.AvgFillPx = engine.FormatPrice(r.AvgFillPx)
+		}
+		want, err := json.Marshal(m)
+		require.NoError(t, err)
+		assert.Equal(t, string(want), string(encodeReport(r)))
+	}
+	assert.LessOrEqual(t, len(encodeReport(largest)), 256, "must fit the encoder's buffer")
 }

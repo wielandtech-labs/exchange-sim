@@ -183,3 +183,4 @@ The server reads environment variables. An invalid value stops it at startup.
 | `RATE_LIMIT_BURST` | `100` | Burst size per client IP |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. `debug` logs every order. |
 | `LOG_FORMAT` | `json` | `json` or `text` |
+| `GOGC` | `400` | Heap growth between garbage collections, in percent. Lower values save memory but pause more often. |

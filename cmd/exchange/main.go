@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -24,7 +25,14 @@ import (
 	"github.com/wielandtech-labs/exchange-sim/feed"
 )
 
-const shutdownTimeout = 10 * time.Second // Per shutdown step
+const (
+	shutdownTimeout = 10 * time.Second // Per shutdown step
+
+	// gcPercent lets the heap grow to 5 times the live data between collections,
+	// against 2 times by default. Every collection stops the world twice, for as long
+	// as the kernel takes to run the threads involved, so fewer means fewer long pauses.
+	gcPercent = 400
+)
 
 func main() {
 	cfg, err := loadConfig(os.Getenv)
@@ -33,6 +41,9 @@ func main() {
 		os.Exit(2)
 	}
 	log := cfg.logger(os.Stdout)
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(gcPercent)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
