@@ -32,8 +32,14 @@ monitoring:
   # Extra labels, for a Prometheus that selects monitors by label. A default
   # kube-prometheus-stack install needs {release: <its release name>}.
   serviceMonitorLabels: {}
+  # Alerts on the metrics that the ServiceMonitor collects. Also needs the operator's
+  # PrometheusRule type, and labels like the ServiceMonitor's.
+  prometheusRule: true
+  prometheusRuleLabels: {}
   # ConfigMap for Grafana's dashboard sidecar, which finds it by the label grafana_dashboard.
   grafanaDashboards: true
+  # A sidecar may only search Grafana's own namespace. Empty means the release's namespace.
+  grafanaDashboardsNamespace: ""
 
 # Off by default: added pods are separate exchanges with their own books (see replicaCount).
 autoscaling:

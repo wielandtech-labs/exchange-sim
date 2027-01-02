@@ -14,7 +14,8 @@ spec:
     matchLabels: {{- include "exchange-sim.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      labels: {{- include "exchange-sim.labels" . | nindent 8 }}
+      # Without the chart's version: a changed label would restart the pod and lose the books.
+      labels: {{- include "exchange-sim.selectorLabels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
       # Shutdown has three steps of up to 10 s each.

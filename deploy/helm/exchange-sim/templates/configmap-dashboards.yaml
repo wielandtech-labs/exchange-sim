@@ -2,15 +2,20 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
+  {{- if .Values.monitoring.grafanaDashboardsNamespace }}
+  # Other namespaces may have a release with the same name.
+  name: {{ .Release.Namespace }}-{{ include "exchange-sim.fullname" . }}-dashboards
+  namespace: {{ .Values.monitoring.grafanaDashboardsNamespace }}
+  {{- else }}
   name: {{ include "exchange-sim.fullname" . }}-dashboards
+  {{- end }}
   labels:
     {{- include "exchange-sim.labels" . | nindent 4 }}
     grafana_dashboard: "1"
 data:
-  {{- /* dashboards/ links to deploy/monitoring/dashboards */}}
   {{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
   {{ base $path }}: |- {{- $.Files.Get $path | trim | nindent 4 }}
   {{- else }}
-  {{- fail "no dashboards found; the chart's dashboards link is broken" }}
+  {{- fail "the chart has no dashboards" }}
   {{- end }}
 {{- end }}

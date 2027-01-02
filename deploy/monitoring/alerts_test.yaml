@@ -1,0 +1,104 @@
+# Unit tests of the Helm chart's alerts; scripts/test-alerts.sh runs them.
+rule_files: [alerts.yaml]
+evaluation_interval: 15s
+
+tests:
+  - name: A healthy exchange under load fires nothing
+    interval: 15s
+    input_series:
+      - series: up{namespace="default", job="exchange-sim"}
+        values: 1x80
+      - series: exchange_inbox_length{namespace="default", job="exchange-sim", symbol="AAPL"}
+        values: 5x80
+      - series: exchange_best_price{namespace="default", job="exchange-sim", symbol="AAPL", side="buy"}
+        values: 150x80
+      - series: exchange_best_price{namespace="default", job="exchange-sim", symbol="AAPL", side="sell"}
+        values: 150.01x80
+      - series: exchange_matching_latency_nanoseconds_bucket{namespace="default", job="exchange-sim", symbol="AAPL", le="100000.0"}
+        values: 0+9950x80
+      - series: exchange_matching_latency_nanoseconds_count{namespace="default", job="exchange-sim", symbol="AAPL"}
+        values: 0+10000x80
+      - series: exchange_http_requests_total{namespace="default", job="exchange-sim", path="/api/v1/orders", status="201"}
+        values: 0+1000x80
+      - series: exchange_http_requests_total{namespace="default", job="exchange-sim", path="/api/v1/orders", status="503"}
+        values: 0+10x80
+      - series: exchange_http_duration_seconds_bucket{namespace="default", job="exchange-sim", path="/api/v1/orders", le="0.1"}
+        values: 0+1000x80
+      - series: exchange_http_duration_seconds_bucket{namespace="default", job="exchange-sim", path="/api/v1/orders", le="+Inf"}
+        values: 0+1000x80
+    promql_expr_test:
+      - expr: ALERTS
+        eval_time: 20m
+        exp_samples: []
+
+  - name: Every alert fires
+    interval: 15s
+    input_series:
+      - series: up{namespace="default", job="exchange-sim"}
+        values: 0x80
+      - series: exchange_inbox_length{namespace="default", job="exchange-sim", symbol="AAPL"}
+        values: 65536x80
+      - series: exchange_best_price{namespace="default", job="exchange-sim", symbol="AAPL", side="buy"}
+        values: 150x80
+      - series: exchange_best_price{namespace="default", job="exchange-sim", symbol="AAPL", side="sell"}
+        values: 150x80
+      # AAPL's matcher is stuck; MSFT's is slow. Older Prometheus writes the bound as 100000.
+      - series: exchange_matching_latency_nanoseconds_count{namespace="default", job="exchange-sim", symbol="AAPL"}
+        values: 1000x80
+      - series: exchange_matching_latency_nanoseconds_bucket{namespace="default", job="exchange-sim", symbol="MSFT", le="100000"}
+        values: 0+9800x80
+      - series: exchange_matching_latency_nanoseconds_count{namespace="default", job="exchange-sim", symbol="MSFT"}
+        values: 0+10000x80
+      - series: exchange_http_requests_total{namespace="default", job="exchange-sim", path="/api/v1/orders", status="503"}
+        values: 0+100x80
+      - series: exchange_http_duration_seconds_bucket{namespace="default", job="exchange-sim", path="/api/v1/orders", le="0.1"}
+        values: 0+90x80
+      - series: exchange_http_duration_seconds_bucket{namespace="default", job="exchange-sim", path="/api/v1/orders", le="0.25"}
+        values: 0+100x80
+      - series: exchange_http_duration_seconds_bucket{namespace="default", job="exchange-sim", path="/api/v1/orders", le="+Inf"}
+        values: 0+100x80
+      - series: exchange_http_duration_seconds_count{namespace="default", job="exchange-sim", path="/api/v1/orders"}
+        values: 0+100x80
+    promql_expr_test:
+      - expr: count by (alertname, severity) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples:
+          - {labels: '{alertname="ExchangeDown", severity="warning"}', value: 1}
+          - {labels: '{alertname="ExchangeMatcherStalled", severity="warning"}', value: 1}
+          - {labels: '{alertname="ExchangeInboxBacklog", severity="warning"}', value: 1}
+          - {labels: '{alertname="ExchangeBookCrossed", severity="warning"}', value: 1}
+          - {labels: '{alertname="ExchangeMatchingSlow", severity="warning"}', value: 1}
+          - {labels: '{alertname="ExchangeAPIErrors", severity="warning"}', value: 1}
+          - {labels: '{alertname="ExchangeAPISlow", severity="warning"}', value: 1}
+
+  - name: One of two pods keeps crashing
+    interval: 15s
+    input_series:
+      - series: up{namespace="default", job="exchange-sim", pod="healthy"}
+        values: 1x80
+      # Up for 1 minute in every 5.
+      - series: up{namespace="default", job="exchange-sim", pod="crashing"}
+        values: 1x3 0x15 1x3 0x15 1x3 0x15 1x3 0x15
+    alert_rule_test:
+      - alertname: ExchangeDown
+        eval_time: 18m
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: default, job: exchange-sim, pod: crashing}
+            exp_annotations:
+              summary: exchange-sim is down
+              description: Pod crashing has been gone or failing its scrapes for most of the last 5 minutes.
+
+  - name: No pod counts as down, while a few slow or failed requests are ignored
+    interval: 15s
+    input_series:
+      - series: exchange_http_requests_total{namespace="default", job="exchange-sim", path="/api/v1/orders", status="503"}
+        values: 0+1x80
+      - series: exchange_matching_latency_nanoseconds_bucket{namespace="default", job="exchange-sim", symbol="AAPL", le="100000.0"}
+        values: 0x80
+      - series: exchange_matching_latency_nanoseconds_count{namespace="default", job="exchange-sim", symbol="AAPL"}
+        values: 0+1x80
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples:
+          - {labels: '{alertname="ExchangeDown"}', value: 1}

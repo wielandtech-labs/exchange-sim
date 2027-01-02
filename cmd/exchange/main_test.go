@@ -88,6 +88,7 @@ func TestRunServesAndShutsDown(t *testing.T) {
 	assert.Regexp(t, `(?m)^exchange_goroutines [1-9]`, exported)
 	assert.Regexp(t, `(?m)^exchange_alloc_bytes [1-9]`, exported)
 	checkDashboards(t, exported)
+	checkAlerts(t, exported)
 
 	cancel()
 	select {
@@ -98,13 +99,26 @@ func TestRunServesAndShutsDown(t *testing.T) {
 	}
 }
 
+var metricName = regexp.MustCompile(`exchange_[a-z_]+`)
+
+// checkAlerts verifies that the Helm chart's alerts only query metrics that the
+// server exports. An alert on any other metric would never fire.
+func checkAlerts(t *testing.T, exported string) {
+	raw, err := os.ReadFile("../../deploy/helm/exchange-sim/templates/prometheusrule.yaml")
+	require.NoError(t, err)
+	names := metricName.FindAllString(string(raw), -1)
+	assert.NotEmpty(t, names)
+	for _, name := range names {
+		assert.Regexp(t, `(?m)^`+name+`[{ ]`, exported)
+	}
+}
+
 // checkDashboards verifies that the Grafana dashboards are well formed and only
 // query metrics that the server exports.
 func checkDashboards(t *testing.T, exported string) {
-	files, err := filepath.Glob("../../deploy/monitoring/dashboards/*.json")
+	files, err := filepath.Glob("../../deploy/helm/exchange-sim/dashboards/*.json")
 	require.NoError(t, err)
 	require.Len(t, files, 3)
-	metric := regexp.MustCompile(`exchange_[a-z_]+`)
 	for _, file := range files {
 		raw, err := os.ReadFile(file)
 		require.NoError(t, err)
@@ -129,7 +143,7 @@ func checkDashboards(t *testing.T, exported string) {
 			}
 			assert.NotEmpty(t, p.Targets, "%s: %s", file, p.Title)
 			for _, target := range p.Targets {
-				names := metric.FindAllString(target.Expr, -1)
+				names := metricName.FindAllString(target.Expr, -1)
 				assert.NotEmpty(t, names, "%s: %s", file, p.Title)
 				for _, name := range names {
 					assert.Regexp(t, `(?m)^`+name+`[{ ]`, exported, "%s: %s", file, p.Title)

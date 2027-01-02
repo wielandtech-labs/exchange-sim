@@ -126,6 +126,10 @@ API. This is the first one while the server handles 40,000 requests/s over WebSo
 
 ![Engine performance dashboard under load](docs/images/engine-performance.png)
 
+On a cluster with the Prometheus Operator, the chart also installs
+[alerts](deploy/helm/exchange-sim/templates/prometheusrule.yaml) for an exchange that
+is down, stalled, overloaded or slow, for API errors, and for a crossed book.
+
 ## Development
 
 ```sh

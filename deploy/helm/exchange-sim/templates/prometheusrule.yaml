@@ -1,0 +1,112 @@
+{{- if and .Values.monitoring.enabled .Values.monitoring.serviceMonitor .Values.monitoring.prometheusRule (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule") }}
+{{- /* The ServiceMonitor's targets get the Service's name as their job. */}}
+{{- $target := printf "namespace=%q, job=%q" .Release.Namespace (include "exchange-sim.fullname" .) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "exchange-sim.fullname" . }}
+  labels:
+    {{- include "exchange-sim.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRuleLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ include "exchange-sim.fullname" . }}
+      rules:
+        # The average also catches a pod that keeps crashing, which is up now and then.
+        # absent() covers having no pod at all.
+        - alert: ExchangeDown
+          expr: |
+            avg_over_time(up{ {{- $target -}} }[5m]) < 0.5
+            or absent(up{ {{- $target -}} })
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: exchange-sim is down
+            description: {{ `"{{ with $labels.pod }}Pod {{ . }}{{ else }}Every pod{{ end }} has been gone or failing its scrapes for most of the last 5 minutes."` }}
+
+        # A matcher blocks when an output channel is full and nothing drains it.
+        - alert: ExchangeMatcherStalled
+          expr: |
+            min_over_time(exchange_inbox_length{ {{- $target -}} }[2m]) > 0
+            and rate(exchange_matching_latency_nanoseconds_count{ {{- $target -}} }[2m]) == 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{ `"{{ $labels.symbol }} has stopped matching"` }}
+            description: {{ `"{{ $labels.symbol }} has requests in its inbox and has processed none for over 2 minutes."` }}
+
+        # A full inbox refuses requests. A healthy matcher empties one in under a second.
+        - alert: ExchangeInboxBacklog
+          expr: exchange_inbox_length{ {{- $target -}} } > {{ div (int64 .Values.exchange.inboxSize) 2 }}
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{ `"{{ $labels.symbol }} is not keeping up with its orders"` }}
+            description: {{ printf "\"{{ $labels.symbol }} has had over half of its %d inbox slots taken for 2 minutes. It refuses requests once they are full.\"" (int64 .Values.exchange.inboxSize) }}
+
+        # Matching leaves no bid at or above an ask, so this is a bug in the engine.
+        # One scrape can mix two states of the book, but not every scrape of a minute.
+        - alert: ExchangeBookCrossed
+          expr: |
+            exchange_best_price{ {{- $target }}, side="buy"}
+            >= ignoring (side) exchange_best_price{ {{- $target }}, side="sell"}
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{ `"The {{ $labels.symbol }} book is crossed"` }}
+            description: {{ `"The best bid of {{ $labels.symbol }}, {{ $value }}, has been at or above its best ask for a minute."` }}
+
+        # 100 µs is the histogram's last bound, so a higher percentile cannot be told
+        # apart. It excludes the wait in the inbox, which ExchangeAPISlow includes.
+        # Prometheus 3 writes the bound as 100000.0. Under 1 request/s, one slow request
+        # would be too large a share.
+        - alert: ExchangeMatchingSlow
+          expr: |
+            (
+              1 - sum by (pod, symbol) (rate(exchange_matching_latency_nanoseconds_bucket{ {{- $target }}, le=~"100000(\\.0)?"}[5m]))
+              / sum by (pod, symbol) (rate(exchange_matching_latency_nanoseconds_count{ {{- $target -}} }[5m]))
+            ) > 0.01
+            and sum by (pod, symbol) (rate(exchange_matching_latency_nanoseconds_count{ {{- $target -}} }[5m])) > 1
+          for: 10m
+          labels:
+            severity: warning
+            namespace: {{ .Release.Namespace | quote }}
+          annotations:
+            summary: {{ `"Matching of {{ $labels.symbol }} is slow"` }}
+            description: {{ `"{{ $value | humanizePercentage }} of {{ $labels.symbol }} requests have taken the matcher over 100 µs for 10 minutes. The pod may be short of CPU."` }}
+
+        # Includes the 503s that refuse orders because an inbox is full, but not orders
+        # refused over WebSocket. Both API alerts ignore the noise of under 30 requests in
+        # 5 minutes.
+        - alert: ExchangeAPIErrors
+          expr: |
+            sum(rate(exchange_http_requests_total{ {{- $target }}, path=~"/api/.*", status=~"5.."}[5m]))
+            / sum(rate(exchange_http_requests_total{ {{- $target }}, path=~"/api/.*"}[5m])) > 0.05
+            and sum(rate(exchange_http_requests_total{ {{- $target }}, path=~"/api/.*"}[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+            namespace: {{ .Release.Namespace | quote }}
+          annotations:
+            summary: The exchange-sim API is failing
+            description: {{ `"{{ $value | humanizePercentage }} of API requests have failed with a server error for 5 minutes."` }}
+
+        - alert: ExchangeAPISlow
+          expr: |
+            histogram_quantile(0.99,
+              sum by (le) (rate(exchange_http_duration_seconds_bucket{ {{- $target }}, path=~"/api/.*"}[5m]))) > 0.1
+            and sum(rate(exchange_http_duration_seconds_count{ {{- $target }}, path=~"/api/.*"}[5m])) > 0.1
+          for: 10m
+          labels:
+            severity: warning
+            namespace: {{ .Release.Namespace | quote }}
+          annotations:
+            summary: The exchange-sim API is slow
+            description: {{ `"The p99 latency of REST requests has been {{ $value | humanizeDuration }} for 10 minutes."` }}
+{{- end }}
