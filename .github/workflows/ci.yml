@@ -33,6 +33,8 @@ jobs:
           version: v2.14.0
       - name: Lint the Helm chart
         run: helm lint --strict deploy/helm/exchange-sim
+      - name: Test the alerts
+        run: scripts/test-alerts.sh
 
   test:
     runs-on: ubuntu-24.04
@@ -107,12 +109,14 @@ jobs:
         run: |
           kind create cluster --wait 60s
           kind load docker-image "$IMAGE:sha-$GITHUB_SHA"
-          kubectl create -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.86.0/example/prometheus-operator-crd/monitoring.coreos.com_servicemonitors.yaml
+          for type in servicemonitors prometheusrules; do
+            kubectl create -f "https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.86.0/example/prometheus-operator-crd/monitoring.coreos.com_$type.yaml"
+          done
           kubectl label namespace default pod-security.kubernetes.io/enforce=restricted
           helm install exchange-sim deploy/helm/exchange-sim --wait --timeout 2m \
             --set "image.tag=sha-$GITHUB_SHA,resources.requests.cpu=1" \
             --set ingress.enabled=true,autoscaling.enabled=true
-          kubectl get servicemonitor,configmap,hpa,ingress
+          kubectl get servicemonitor,prometheusrule,configmap,hpa,ingress
       - name: Trade on it
         run: kubectl exec deploy/exchange-sim -- /loadtest -rate 1000 -duration 5s
       - name: Show what went wrong

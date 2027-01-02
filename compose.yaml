@@ -29,4 +29,4 @@ services:
     volumes:
       - ./deploy/monitoring/grafana/datasource.yaml:/etc/grafana/provisioning/datasources/exchange-sim.yaml:ro
       - ./deploy/monitoring/grafana/dashboards.yaml:/etc/grafana/provisioning/dashboards/exchange-sim.yaml:ro
-      - ./deploy/monitoring/dashboards:/var/lib/grafana/dashboards:ro
+      - ./deploy/helm/exchange-sim/dashboards:/var/lib/grafana/dashboards:ro
